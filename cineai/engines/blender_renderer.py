@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from cineai.engines.audio import create_narration, detect_script_language
+from cineai.engines.action_planner import plan_story
 
 BLENDER_PATH = os.getenv("BLENDER_PATH", "/usr/bin/blender")
 SCENE_SCRIPT = Path(__file__).with_name("blender_scene.py")
@@ -169,8 +170,38 @@ def render_3d_movie(
         story_file = temp / "story.json"
         silent_video = temp / "silent.mp4"
 
+        # Convert screenplay text into structured character actions before Blender starts.
+        # The Blender scene script consumes this plan to select character movement,
+        # reactions, prop interactions and camera direction.
+        try:
+            action_plan = plan_story({**story, "scenes": scenes})
+            if not isinstance(action_plan, (dict, list)):
+                raise TypeError("plan_story() must return a dictionary or list.")
+            print(
+                f"[CineAI] Action plan generated for {len(scenes)} scenes.",
+                flush=True,
+            )
+        except Exception as exc:
+            raise RuntimeError(
+                "Could not create the animation action plan. "
+                "Check cineai/engines/action_planner.py and its imports. "
+                f"Details: {exc}"
+            ) from exc
+
+        render_payload = {
+            **story,
+            "scenes": scenes,
+            "action_plan": action_plan,
+            "render_settings": {
+                "scene_seconds": safe_seconds,
+                "fps": safe_fps,
+                "width": safe_width,
+                "height": safe_height,
+                "threads": cpu_threads,
+            },
+        }
         story_file.write_text(
-            json.dumps({**story, "scenes": scenes}, ensure_ascii=False),
+            json.dumps(render_payload, ensure_ascii=False, default=str),
             encoding="utf-8",
         )
 
@@ -242,6 +273,11 @@ def render_3d_movie(
         total_video_duration = float(len(scenes) * safe_seconds)
 
         if narration_files:
+            print(
+                f"[CineAI] Narration generated for {len(narration_files)} scene(s) "
+                f"using language={lang!r}.",
+                flush=True,
+            )
             # Concatenate narration clips
             concat_file = temp / "audio_list.txt"
             concat_file.write_text(
@@ -274,6 +310,10 @@ def render_3d_movie(
                 "Narration padding",
             )
         else:
+            print(
+                "[CineAI] No narration audio was generated; using fallback tone.",
+                flush=True,
+            )
             # Fallback: soft background tone or silence
             audio_track = temp / "audio_final.wav"
             _make_soft_tone_wav(audio_track, total_video_duration, ffmpeg)
