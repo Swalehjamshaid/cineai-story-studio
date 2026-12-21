@@ -107,8 +107,13 @@ def add_cone(name, location, radius, depth, material, vertices=9):
     return obj
 
 
-def add_parented_sphere(name, parent, local_location, scale, material):
-    obj = add_uv_sphere(name, (0, 0, 0), scale, material)
+def add_parented_sphere(
+    name, parent, local_location, scale, material, segments=16, rings=10
+):
+    """Create a sphere and attach it to a character rig pivot."""
+    obj = add_uv_sphere(
+        name, (0, 0, 0), scale, material, segments=segments, rings=rings
+    )
     obj.parent = parent
     obj.location = local_location
     return obj
