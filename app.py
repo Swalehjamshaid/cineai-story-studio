@@ -11,6 +11,7 @@ from PIL import Image, ImageDraw
 from gtts import gTTS
 from groq import Groq
 from openai import OpenAI
+from magic_hour import Client as MagicHourClient
 from sqlalchemy import create_engine, text
 
 # ---------------------------------------------------------------------
@@ -32,6 +33,8 @@ GROQ_MODEL = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile").strip()
 
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "").strip()
 OPENAI_IMAGE_MODEL = os.getenv("OPENAI_IMAGE_MODEL", "gpt-image-1").strip()
+MAGIC_HOUR_API_KEY = os.getenv("MAGIC_HOUR_API_KEY", "").strip()
+MAGIC_HOUR_MODEL = os.getenv("MAGIC_HOUR_MODEL", "ltx-2.5").strip()
 
 LANGUAGE_CODES = {
     "English": "en",
@@ -261,7 +264,9 @@ def make_narration(text_value, audio_path, language):
         )
 
 
-def make_video(project_dir, script, use_ai_images, image_client, language, style, progress=None):
+def make_video(project_dir, script, use_magic_hour, magic_client, image_client,
+               language, style, progress=None):
+    """Render real Magic Hour video clips when configured; otherwise use the existing illustrated fallback."""
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg:
         raise RuntimeError("FFmpeg is not installed in this Railway container.")
@@ -270,63 +275,103 @@ def make_video(project_dir, script, use_ai_images, image_client, language, style
     scenes = script["scenes"]
 
     for index, scene in enumerate(scenes, start=1):
-        image_path = project_dir / f"scene_{index:02d}.png"
         audio_path = project_dir / f"scene_{index:02d}.mp3"
         clip_path = project_dir / f"clip_{index:02d}.mp4"
 
-        if progress:
-            progress.write(f"Preparing artwork for scene {index}/{len(scenes)}...")
-
-        if use_ai_images:
-            if image_client is None:
-                raise RuntimeError("OPENAI_API_KEY is required for AI scene images.")
-            generate_scene_image(
-                image_client,
-                scene["visual_prompt"],
-                image_path,
-                style,
-            )
-        else:
-            create_placeholder(
-                image_path,
-                script["title"],
-                index,
-                scene["visual_prompt"],
-            )
-
+        narration = scene.get("narration") or script.get("narration") or script["title"]
         if progress:
             progress.write(f"Creating narration for scene {index}/{len(scenes)}...")
-
-        narration = scene.get("narration") or script.get("narration") or script["title"]
         make_narration(narration, audio_path, language)
 
-        # Subtle zoom/pan gives still artwork a simple motion effect.
-        # This is illustrated-video movement, not full AI character animation.
-        video_filter = (
-            "scale=1400:788,"
-            "zoompan=z='min(zoom+0.0008,1.08)':d=125:"
-            "x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':"
-            "s=1280x720:fps=25,"
-            "setsar=1,format=yuv420p"
-        )
+        if use_magic_hour:
+            if magic_client is None:
+                raise RuntimeError("MAGIC_HOUR_API_KEY is required for AI video scenes.")
 
-        command = [
-            ffmpeg, "-y",
-            "-loop", "1", "-i", str(image_path),
-            "-i", str(audio_path),
-            "-vf", video_filter,
-            "-c:v", "libx264",
-            "-preset", "veryfast",
-            "-tune", "stillimage",
-            "-c:a", "aac",
-            "-b:a", "192k",
-            "-pix_fmt", "yuv420p",
-            "-shortest",
-            str(clip_path),
-        ]
-        completed = subprocess.run(command, capture_output=True, text=True)
-        if completed.returncode != 0:
-            raise RuntimeError(f"FFmpeg scene rendering failed: {completed.stderr[-1500:]}")
+            # Current LTX-2.5 supports short text-to-video generations.
+            # Generate a real moving scene for each Groq-written visual prompt.
+            scene_prompt = (
+                f"{scene['visual_prompt']}. "
+                f"Visual style: {style}. "
+                f"Camera direction: {scene.get('camera_direction', 'cinematic movement')}. "
+                "Original animated film scene, coherent motion, expressive characters, "
+                "high visual quality, no text, no subtitles, no logos, no watermark."
+            )
+            if progress:
+                progress.write(f"Generating real AI video for scene {index}/{len(scenes)} with Magic Hour...")
+
+            # Request a short clip. The SDK waits for completion and downloads the output.
+            result = magic_client.v1.text_to_video.generate(
+                end_seconds=5.0,
+                style={"prompt": scene_prompt},
+                aspect_ratio="16:9",
+                audio=False,
+                model=MAGIC_HOUR_MODEL,
+                name=f"CineAI scene {index}",
+                resolution="480p",
+                wait_for_completion=True,
+                download_outputs=True,
+                download_directory=str(project_dir),
+                max_wait_seconds=600,
+            )
+
+            downloaded = getattr(result, "downloaded_paths", None) or []
+            if not downloaded:
+                raise RuntimeError(
+                    f"Magic Hour did not return a downloaded video for scene {index}. "
+                    f"Project ID: {getattr(result, 'id', 'unknown')}; "
+                    f"status: {getattr(result, 'status', 'unknown')}."
+                )
+            generated_video = Path(downloaded[0])
+            if not generated_video.exists():
+                raise RuntimeError(f"Magic Hour output file was not found: {generated_video}")
+
+            # Loop the short generated scene under narration, then encode a consistent MP4 clip.
+            mux_command = [
+                ffmpeg, "-y",
+                "-stream_loop", "-1", "-i", str(generated_video),
+                "-i", str(audio_path),
+                "-vf", "scale=1280:720:force_original_aspect_ratio=increase,crop=1280:720,setsar=1",
+                "-map", "0:v:0", "-map", "1:a:0",
+                "-c:v", "libx264", "-preset", "veryfast",
+                "-c:a", "aac", "-b:a", "192k",
+                "-pix_fmt", "yuv420p", "-shortest",
+                "-movflags", "+faststart", str(clip_path),
+            ]
+            completed = subprocess.run(mux_command, capture_output=True, text=True)
+            if completed.returncode != 0:
+                raise RuntimeError(
+                    f"FFmpeg could not combine Magic Hour video and narration: "
+                    f"{completed.stderr[-1500:]}"
+                )
+        else:
+            # Preserve the original demo-image workflow when Magic Hour is not selected.
+            image_path = project_dir / f"scene_{index:02d}.png"
+            if image_client is not None:
+                generate_scene_image(image_client, scene["visual_prompt"], image_path, style)
+            else:
+                create_placeholder(image_path, script["title"], index, scene["visual_prompt"])
+
+            if progress:
+                progress.write(f"Rendering illustrated fallback scene {index}/{len(scenes)}...")
+            video_filter = (
+                "scale=1400:788,"
+                "zoompan=z='min(zoom+0.0008,1.08)':d=125:"
+                "x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':"
+                "s=1280x720:fps=25,"
+                "setsar=1,format=yuv420p"
+            )
+            command = [
+                ffmpeg, "-y",
+                "-loop", "1", "-i", str(image_path),
+                "-i", str(audio_path),
+                "-vf", video_filter,
+                "-c:v", "libx264", "-preset", "veryfast", "-tune", "stillimage",
+                "-c:a", "aac", "-b:a", "192k", "-pix_fmt", "yuv420p",
+                "-shortest", str(clip_path),
+            ]
+            completed = subprocess.run(command, capture_output=True, text=True)
+            if completed.returncode != 0:
+                raise RuntimeError(f"FFmpeg scene rendering failed: {completed.stderr[-1500:]}")
 
         clip_files.append(clip_path)
 
@@ -342,20 +387,15 @@ def make_video(project_dir, script, use_ai_images, image_client, language, style
     output_path = project_dir / "final_story.mp4"
     completed = subprocess.run(
         [
-            ffmpeg, "-y",
-            "-f", "concat",
-            "-safe", "0",
-            "-i", str(concat_file),
-            "-c", "copy",
-            "-movflags", "+faststart",
-            str(output_path),
+            ffmpeg, "-y", "-f", "concat", "-safe", "0",
+            "-i", str(concat_file), "-c", "copy",
+            "-movflags", "+faststart", str(output_path),
         ],
         capture_output=True,
         text=True,
     )
     if completed.returncode != 0:
         raise RuntimeError(f"FFmpeg final assembly failed: {completed.stderr[-1500:]}")
-
     return output_path
 
 
@@ -378,12 +418,12 @@ if GROQ_API_KEY:
 else:
     st.error("GROQ_API_KEY is missing. Add it in Railway Variables to generate stories.")
 
-if OPENAI_API_KEY:
-    st.info("AI image generation is available.")
+if MAGIC_HOUR_API_KEY:
+    st.info(f"Magic Hour video generation is configured ({MAGIC_HOUR_MODEL}).")
 else:
     st.info(
-        "OPENAI_API_KEY is not configured. Groq can still write the story, "
-        "but scene images will use demo placeholder artwork unless you add an image provider."
+        "MAGIC_HOUR_API_KEY is not configured. The app will use illustrated demo scenes, "
+        "not AI-generated moving video."
     )
 
 with st.sidebar:
@@ -411,10 +451,10 @@ with st.sidebar:
         options=[30, 45, 60, 90, 120, 180],
         value=60,
     )
-    generate_images = st.checkbox(
-        "Generate AI scene images (requires OPENAI_API_KEY)",
-        value=bool(OPENAI_API_KEY),
-        disabled=not bool(OPENAI_API_KEY),
+    generate_ai_video = st.checkbox(
+        "Generate real AI video scenes (requires MAGIC_HOUR_API_KEY)",
+        value=bool(MAGIC_HOUR_API_KEY),
+        disabled=not bool(MAGIC_HOUR_API_KEY),
     )
     generate_button = st.button(
         "✨ Generate animated story",
@@ -428,12 +468,13 @@ if generate_button:
         st.error("Please enter a story idea with at least 10 characters.")
         st.stop()
 
-    if generate_images and not OPENAI_API_KEY:
-        st.error("Add OPENAI_API_KEY or turn off AI image generation.")
+    if generate_ai_video and not MAGIC_HOUR_API_KEY:
+        st.error("Add MAGIC_HOUR_API_KEY in Railway Variables.")
         st.stop()
 
     groq_client = Groq(api_key=GROQ_API_KEY)
-    image_client = OpenAI(api_key=OPENAI_API_KEY) if generate_images else None
+    magic_client = MagicHourClient(token=MAGIC_HOUR_API_KEY) if generate_ai_video else None
+    image_client = OpenAI(api_key=OPENAI_API_KEY) if (OPENAI_API_KEY and not generate_ai_video) else None
 
     project_id = str(uuid.uuid4())
     project_directory = DATA_DIR / project_id
@@ -458,7 +499,8 @@ if generate_button:
             video_file = make_video(
                 project_directory,
                 screenplay,
-                generate_images,
+                generate_ai_video,
+                magic_client,
                 image_client,
                 narration_language,
                 visual_style,
@@ -489,7 +531,7 @@ if generate_button:
         st.error(f"Production failed: {exc}")
         st.info(
             "Check Railway deployment logs. Confirm GROQ_API_KEY is valid. "
-            "If AI images are enabled, also check OPENAI_API_KEY, image-model access and billing."
+            "If AI video is enabled, also check MAGIC_HOUR_API_KEY, Magic Hour model access and available credits."
         )
 
 if "last_script" in st.session_state:
@@ -513,8 +555,8 @@ if "last_script" in st.session_state:
 
 st.divider()
 st.caption(
-    "Current MVP output: narrated illustrated scenes with subtle camera movement. "
-    "It is not yet full AI character animation. Durable customer media storage, "
-    "authentication, payments, background queues and AI video-provider integration "
-    "are future production milestones."
+    "When Magic Hour is enabled, the MVP generates short moving AI video scenes and combines them "
+    "with narration. Longer scene durations may loop the generated short clip. Full feature-film "
+    "production, durable customer media storage, authentication, payments and background queues "
+    "remain future production milestones."
 )
