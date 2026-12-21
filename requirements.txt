@@ -1,8 +1,10 @@
-groq>=0.11,<1
 streamlit>=1.40,<2
 openai>=1.50,<3
+groq>=0.11,<1
+magic_hour>=0.110,<1
 sqlalchemy>=2.0,<3
 psycopg[binary]>=3.2,<4
 pydantic-settings>=2.5,<3
 Pillow>=10,<12
 gTTS>=2.5,<3
+httpx>=0.27,<1
