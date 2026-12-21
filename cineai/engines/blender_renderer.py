@@ -6,12 +6,15 @@ import shutil
 import subprocess
 import tempfile
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from cineai.engines.audio import create_narration, detect_script_language
 
 BLENDER_PATH = os.getenv("BLENDER_PATH", "/usr/bin/blender")
 SCENE_SCRIPT = Path(__file__).with_name("blender_scene.py")
+
+ProgressCallback = Callable[[int, int, str], None] | None
+
 
 def _find_executable(configured: str, label: str) -> str:
     found = shutil.which(configured)
@@ -21,6 +24,7 @@ def _find_executable(configured: str, label: str) -> str:
     if candidate.is_file():
         return str(candidate)
     raise RuntimeError(f"{label} executable not found: {configured!r}")
+
 
 def _run(command: list[str], timeout: int, label: str) -> subprocess.CompletedProcess:
     try:
@@ -34,6 +38,43 @@ def _run(command: list[str], timeout: int, label: str) -> subprocess.CompletedPr
         raise RuntimeError(f"{label} failed (exit {result.returncode}):\n{log}")
     return result
 
+
+def _make_silent_wav(path: Path, duration_sec: float, ffmpeg: str) -> Path:
+    """Create a silent stereo WAV fallback."""
+    dur = max(1.0, float(duration_sec))
+    _run(
+        [
+            ffmpeg, "-y",
+            "-f", "lavfi", "-i", f"anullsrc=r=44100:cl=stereo",
+            "-t", f"{dur:.2f}",
+            "-c:a", "pcm_s16le",
+            str(path),
+        ],
+        60,
+        "Silent audio generation",
+    )
+    return path
+
+
+def _make_soft_tone_wav(path: Path, duration_sec: float, ffmpeg: str) -> Path:
+    """Optional gentle background tone so the MP4 is never completely silent."""
+    dur = max(1.0, float(duration_sec))
+    _run(
+        [
+            ffmpeg, "-y",
+            "-f", "lavfi",
+            "-i", f"sine=frequency=220:sample_rate=44100",
+            "-t", f"{dur:.2f}",
+            "-af", "volume=0.04",
+            "-c:a", "pcm_s16le",
+            str(path),
+        ],
+        60,
+        "Background tone generation",
+    )
+    return path
+
+
 def render_3d_movie(
     story: dict[str, Any],
     output_path: str | Path,
@@ -45,22 +86,30 @@ def render_3d_movie(
     language: str = "en",
     narration_language: str | None = None,
     narration_speed: int = 150,
+    narration_enabled: bool = True,
+    progress_callback: ProgressCallback = None,
+    burn_captions: bool = True,
 ) -> Path:
-    """Render Blender video, synthesize scene narration, and mux AAC audio."""
+    """Render Blender video, synthesize narration, overlay captions, mux AAC audio."""
     output_path = Path(output_path).resolve()
     output_path.parent.mkdir(parents=True, exist_ok=True)
+
     if not SCENE_SCRIPT.is_file():
         raise RuntimeError(f"Blender scene script is missing: {SCENE_SCRIPT}")
+
     scenes = (story or {}).get("scenes") or []
     if not scenes:
         raise RuntimeError("The screenplay contains no scenes.")
     scenes = scenes[:6]
+
     lang = narration_language or language or "en"
     all_narration = " ".join(
         str(item.get("narration", "")).strip()
-        for item in scenes if str(item.get("narration", "")).strip()
+        for item in scenes
+        if str(item.get("narration", "")).strip()
     )
     lang = detect_script_language(all_narration, lang)
+
     blender = _find_executable(BLENDER_PATH, "Blender")
     ffmpeg = _find_executable(os.getenv("FFMPEG_PATH", "ffmpeg"), "FFmpeg")
     cpu_threads = max(1, min(int(threads or os.getenv("CINEAI_RENDER_THREADS", "2")), 4))
@@ -69,66 +118,188 @@ def render_3d_movie(
     safe_width = max(320, min(int(width), 1280))
     safe_height = max(180, min(int(height), 720))
 
+    def _report(scene_idx: int, stage: str):
+        if progress_callback:
+            try:
+                progress_callback(scene_idx, len(scenes), stage)
+            except Exception:
+                pass
+
     with tempfile.TemporaryDirectory(prefix="cineai-blender-") as temp_dir:
         temp = Path(temp_dir)
         story_file = temp / "story.json"
         silent_video = temp / "silent.mp4"
-        narration_files: list[Path] = []
+
         story_file.write_text(
             json.dumps({**story, "scenes": scenes}, ensure_ascii=False),
-            encoding="utf-8"
+            encoding="utf-8",
         )
+
+        _report(0, "starting Blender")
         command = [
-            blender, "--background", "--factory-startup", "--threads", str(cpu_threads),
-            "--python", str(SCENE_SCRIPT), "--", str(story_file), str(silent_video),
-            str(safe_seconds), str(safe_fps), str(safe_width), str(safe_height),
+            blender, "--background", "--factory-startup",
+            "--threads", str(cpu_threads),
+            "--python", str(SCENE_SCRIPT), "--",
+            str(story_file), str(silent_video),
+            str(safe_seconds), str(safe_fps),
+            str(safe_width), str(safe_height),
         ]
         timeout = max(300, len(scenes) * safe_seconds * safe_fps * 12)
         _run(command, timeout, "Blender rendering")
+
         if not silent_video.is_file() or silent_video.stat().st_size < 1024:
             raise RuntimeError("Blender did not produce a valid video.")
 
-        for index, item in enumerate(scenes, start=1):
-            narration = str(item.get("narration", "")).strip()
-            if not narration:
-                continue
-            wav = temp / f"narration_{index:02d}.wav"
-            create_narration(narration, wav, lang, narration_speed)
-            narration_files.append(wav)
+        _report(len(scenes), "Blender render complete")
 
-        if not narration_files:
-            raise RuntimeError("No scene narration was supplied; cannot create a voiced movie.")
+        # -------- Narration (optional, failure tolerant) --------
+        narration_files: list[Path] = []
+        if narration_enabled:
+            for index, item in enumerate(scenes, start=1):
+                narration = str(item.get("narration", "")).strip()
+                if not narration:
+                    continue
+                wav = temp / f"narration_{index:02d}.wav"
+                try:
+                    create_narration(narration, wav, lang, narration_speed)
+                    if wav.is_file() and wav.stat().st_size > 512:
+                        narration_files.append(wav)
+                        _report(index, "narration ready")
+                except Exception:
+                    # Skip this scene; keep rendering
+                    continue
 
-        # Concatenate narration clips in scene order. This is narration, not music.
-        concat_file = temp / "audio_list.txt"
-        concat_file.write_text(
-            "".join(f"file '{p.as_posix()}'\n" for p in narration_files),
-            encoding="utf-8"
-        )
-        narration_wav = temp / "narration.wav"
-        _run([
-            ffmpeg, "-y", "-f", "concat", "-safe", "0", "-i", str(concat_file),
-            "-c:a", "pcm_s16le", str(narration_wav)
-        ], 180, "Narration concatenation")
+        total_video_duration = float(len(scenes) * safe_seconds)
 
-        # Fit narration to video duration; pad silence if speech is shorter.
-        _run([
-            ffmpeg, "-y", "-i", str(silent_video), "-i", str(narration_wav),
-            "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy", "-c:a", "aac",
-            "-b:a", "128k", "-af", "apad", "-shortest", "-movflags", "+faststart",
-            str(output_path)
-        ], 180, "Audio/video muxing")
+        if narration_files:
+            # Concatenate narration clips
+            concat_file = temp / "audio_list.txt"
+            concat_file.write_text(
+                "".join(f"file '{p.as_posix()}'\n" for p in narration_files),
+                encoding="utf-8",
+            )
+            raw_narration = temp / "narration_concat.wav"
+            _run(
+                [
+                    ffmpeg, "-y", "-f", "concat", "-safe", "0",
+                    "-i", str(concat_file),
+                    "-c:a", "pcm_s16le",
+                    str(raw_narration),
+                ],
+                180,
+                "Narration concatenation",
+            )
+            # Pad to video duration
+            audio_track = temp / "audio_final.wav"
+            _run(
+                [
+                    ffmpeg, "-y",
+                    "-i", str(raw_narration),
+                    "-af", "apad",
+                    "-t", f"{total_video_duration:.2f}",
+                    "-c:a", "pcm_s16le",
+                    str(audio_track),
+                ],
+                180,
+                "Narration padding",
+            )
+        else:
+            # Fallback: soft background tone or silence
+            audio_track = temp / "audio_final.wav"
+            _make_soft_tone_wav(audio_track, total_video_duration, ffmpeg)
+            _report(len(scenes), "fallback audio (no narration)")
+
+        # -------- Build FFmpeg caption overlays --------
+        inputs: list[str] = ["-i", str(silent_video)]
+        caption_pngs: list[Path] = []
+        caption_enable: list[str] = []
+
+        if burn_captions:
+            try:
+                from cineai.engines.text_overlay import make_caption_png
+            except Exception:
+                make_caption_png = None  # type: ignore
+
+            if make_caption_png is not None:
+                for i, item in enumerate(scenes):
+                    narration = str(item.get("narration", "")).strip()
+                    if not narration:
+                        continue
+                    cap_path = temp / f"caption_{i:02d}.png"
+                    try:
+                        make_caption_png(
+                            narration, lang, cap_path,
+                            safe_width, height=150,
+                        )
+                        if cap_path.is_file():
+                            caption_pngs.append(cap_path)
+                            start = i * safe_seconds
+                            end = start + safe_seconds
+                            caption_enable.append(
+                                f"between(t,{start},{end})"
+                            )
+                            inputs += ["-i", str(cap_path)]
+                    except Exception:
+                        continue
+
+        # Add audio input last so its index is predictable
+        audio_input_index = sum(1 for _ in range(len(caption_pngs))) + 1
+        inputs += ["-i", str(audio_track)]
+
+        # Build filter_complex
+        filter_parts: list[str] = []
+        last_label = "0:v"
+        caption_idx = 1
+
+        for i in range(len(caption_pngs)):
+            out_label = f"v{i}"
+            filter_parts.append(
+                f"[{last_label}][{caption_idx}:v]"
+                f"overlay=0:H-h-28:enable='{caption_enable[i]}'"
+                f"[{out_label}]"
+            )
+            last_label = out_label
+            caption_idx += 1
+
+        cmd = [ffmpeg, "-y", *inputs]
+        if filter_parts:
+            cmd += ["-filter_complex", ";".join(filter_parts)]
+            cmd += ["-map", f"[{last_label}]"]
+        else:
+            cmd += ["-map", "0:v:0"]
+
+        cmd += [
+            "-map", f"{audio_input_index}:a:0",
+            "-c:v", "libx264",
+            "-preset", "veryfast",
+            "-pix_fmt", "yuv420p",
+            "-c:a", "aac",
+            "-b:a", "128k",
+            "-shortest",
+            "-movflags", "+faststart",
+            str(output_path),
+        ]
+
+        _report(len(scenes), "muxing audio/video")
+        _run(cmd, 240, "Audio/video muxing")
 
     if not output_path.is_file() or output_path.stat().st_size < 1500:
         raise RuntimeError("Final MP4 was not created.")
-    # Verify an audio stream exists.
+
+    # Verify an audio stream exists
     ffprobe = shutil.which(os.getenv("FFPROBE_PATH", "ffprobe"))
     if ffprobe:
         probe = subprocess.run(
-            [ffprobe, "-v", "error", "-select_streams", "a:0",
-             "-show_entries", "stream=codec_name", "-of", "default=nw=1",
-             str(output_path)], capture_output=True, text=True, timeout=20, check=False
+            [
+                ffprobe, "-v", "error",
+                "-select_streams", "a:0",
+                "-show_entries", "stream=codec_name",
+                "-of", "default=nw=1",
+                str(output_path),
+            ],
+            capture_output=True, text=True, timeout=20, check=False,
         )
         if probe.returncode != 0 or not (probe.stdout or "").strip():
-            raise RuntimeError("Final MP4 has no audio stream; narration mux verification failed.")
+            raise RuntimeError("Final MP4 has no audio stream; mux verification failed.")
+
     return output_path
