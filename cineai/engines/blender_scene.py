@@ -1,6 +1,21 @@
-# CineAI Story Studio - character-aware Blender scene renderer
+# ============================================================
+# FILE: cineai/engines/blender_scene.py
+# PROJECT: CineAI Story Studio
+# PURPOSE: Character-aware, scene-based Blender movie renderer
+#
 # CLI:
 # blender -b --python blender_scene.py -- story.json output.mp4 scene_seconds fps width height
+#
+# Integrates:
+#   cineai/engines/character_manager.py
+#   cineai/engines/action_planner.py
+#   cineai/engines/animation_library.py
+#
+# IMPORTANT:
+# This is a procedural CPU-friendly renderer. It improves staging,
+# character consistency, action execution, camera shots and scene
+# visibility, but it does not replace professionally rigged 3D assets.
+# ============================================================
 
 from __future__ import annotations
 
@@ -9,9 +24,28 @@ import math
 import os
 import sys
 from pathlib import Path
+from typing import Any
 
 import bpy
 from mathutils import Vector
+
+# Make the project package importable when Blender is launched from Railway.
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+try:
+    from cineai.engines.character_manager import (
+        list_character_specs,
+        get_character_spec,
+        find_character_mentions,
+    )
+    from cineai.engines.action_planner import plan_story
+    from cineai.engines.animation_library import apply_action
+    CINEAI_MODULES_AVAILABLE = True
+except Exception as exc:
+    print(f"CINEAI_MODULE_IMPORT_WARNING: {exc}", flush=True)
+    CINEAI_MODULES_AVAILABLE = False
 
 
 def cli_args():
@@ -25,7 +59,7 @@ def clamp(value, low, high):
 
 
 def material(name, color, roughness=0.7, emission=0.0, metallic=0.0):
-    mat = bpy.data.materials.new(name)
+    mat = bpy.data.materials.get(name) or bpy.data.materials.new(name)
     mat.diffuse_color = (*color, 1)
     mat.use_nodes = True
     bsdf = mat.node_tree.nodes.get("Principled BSDF")
@@ -43,7 +77,7 @@ def material(name, color, roughness=0.7, emission=0.0, metallic=0.0):
     return mat
 
 
-def sphere(name, loc, scale, mat, parent=None, segments=20, rings=12):
+def sphere(name, loc, scale, mat, parent=None, segments=24, rings=16):
     bpy.ops.mesh.primitive_uv_sphere_add(
         segments=segments, ring_count=rings, radius=1, location=loc
     )
@@ -73,7 +107,7 @@ def cube(name, loc, dims, mat, bevel=0.04):
     return obj
 
 
-def cylinder(name, loc, radius, depth, mat, vertices=20):
+def cylinder(name, loc, radius, depth, mat, vertices=24):
     bpy.ops.mesh.primitive_cylinder_add(
         vertices=vertices, radius=radius, depth=depth, location=loc
     )
@@ -103,8 +137,23 @@ def key_rotation(obj, frame, rotation):
     obj.keyframe_insert(data_path="rotation_euler", frame=frame)
 
 
-def animate_visible(obj, start, end, total):
-    # Key visibility on each child because hiding an Empty does not hide its children.
+def smooth_action(obj):
+    anim = getattr(obj, "animation_data", None)
+    action = getattr(anim, "action", None) if anim else None
+    if not action:
+        return
+    try:
+        for curve in action.fcurves:
+            for point in curve.keyframe_points:
+                point.interpolation = "BEZIER"
+                point.handle_left_type = "AUTO_CLAMPED"
+                point.handle_right_type = "AUTO_CLAMPED"
+    except Exception:
+        pass
+
+
+def animate_visible(obj, start, end, total_frames):
+    """Show an object only during its assigned scene, including its children."""
     stack, seen = [obj], set()
     while stack:
         current = stack.pop()
@@ -118,9 +167,20 @@ def animate_visible(obj, start, end, total):
         current.keyframe_insert(data_path="hide_render", frame=start)
         current.hide_render = False
         current.keyframe_insert(data_path="hide_render", frame=end)
-        if end < total:
+        if end < total_frames:
             current.hide_render = True
             current.keyframe_insert(data_path="hide_render", frame=end + 1)
+        smooth_action(current)
+
+
+def track_new_objects(before_names):
+    """Return all objects created since the supplied snapshot."""
+    return [obj for obj in bpy.data.objects if obj.name not in before_names]
+
+
+def set_scene_visibility(objects, start, end, total_frames):
+    for obj in objects:
+        animate_visible(obj, start, end, total_frames)
 
 
 def parent_to(obj, root, local):
@@ -129,8 +189,8 @@ def parent_to(obj, root, local):
     return obj
 
 
-def make_puppy(name, x, y, z, start, end):
-    """Create a recognizable stylized four-legged golden puppy with floppy ears."""
+def make_puppy(name, x, y, z, start, end, total_frames):
+    """Create a stylized puppy with independently moving legs, ears and tail."""
     gold = material(f"{name}_GoldenFur", (0.72, 0.37, 0.09), 0.9)
     light = material(f"{name}_MuzzleFur", (0.95, 0.68, 0.34), 0.9)
     dark = material(f"{name}_EyesNose", (0.035, 0.018, 0.012), 0.3)
@@ -146,7 +206,6 @@ def make_puppy(name, x, y, z, start, end):
     parent_to(body, root, (0, 0, 0.62))
     chest = sphere(f"{name}_Chest", (0, 0, 0), (0.34, 0.34, 0.38), light)
     parent_to(chest, root, (0.38, -0.015, 0.62))
-
     head = sphere(f"{name}_Head", (0, 0, 0), (0.39, 0.35, 0.39), gold)
     parent_to(head, root, (0.68, -0.015, 0.98))
     muzzle = sphere(f"{name}_Muzzle", (0, 0, 0), (0.23, 0.25, 0.18), light)
@@ -154,12 +213,14 @@ def make_puppy(name, x, y, z, start, end):
     nose = sphere(f"{name}_Nose", (0, 0, 0), (0.09, 0.075, 0.065), dark)
     parent_to(nose, root, (1.12, -0.20, 0.94))
 
+    ears = []
     for side in (-1, 1):
         eye = sphere(f"{name}_Eye_{side}", (0, 0, 0), (0.055, 0.045, 0.07), dark)
         parent_to(eye, root, (0.83, side * 0.235, 1.08))
         ear = sphere(f"{name}_FloppyEar_{side}", (0, 0, 0), (0.16, 0.12, 0.30), gold)
         parent_to(ear, root, (0.53, side * 0.30, 0.93))
         ear.rotation_euler[1] = -0.35
+        ears.append(ear)
         ear_inside = sphere(f"{name}_EarInner_{side}", (0, 0, 0), (0.095, 0.035, 0.20), inner)
         parent_to(ear_inside, root, (0.54, side * 0.395, 0.93))
         ear_inside.rotation_euler[1] = -0.35
@@ -170,39 +231,40 @@ def make_puppy(name, x, y, z, start, end):
     tag = sphere(f"{name}_SilverTag", (0, 0, 0), (0.07, 0.035, 0.09), silver)
     parent_to(tag, root, (0.43, -0.285, 0.79))
 
-    legs = []
+    legs, paws = [], []
     for lx in (0.36, -0.38):
         for side in (-1, 1):
-            leg = sphere(
-                f"{name}_Leg_{lx}_{side}", (0, 0, 0),
-                (0.13, 0.13, 0.31), gold
-            )
+            leg = sphere(f"{name}_Leg_{lx}_{side}", (0, 0, 0),
+                         (0.13, 0.13, 0.31), gold)
             parent_to(leg, root, (lx, side * 0.22, 0.28))
-            paw = sphere(
-                f"{name}_Paw_{lx}_{side}", (0, 0, 0),
-                (0.17, 0.14, 0.10), light
-            )
+            paw = sphere(f"{name}_Paw_{lx}_{side}", (0, 0, 0),
+                         (0.17, 0.14, 0.10), light)
             parent_to(paw, root, (lx + 0.04, side * 0.22, 0.09))
             legs.append(leg)
+            paws.append(paw)
 
     tail = sphere(f"{name}_Tail", (0, 0, 0), (0.29, 0.12, 0.12), gold)
     parent_to(tail, root, (-0.60, 0, 0.79))
     tail.rotation_euler[1] = -0.55
 
-    # A small shiver and tail wag; motion is deliberately readable at preview FPS.
-    for frame, tilt in ((start, -0.08), ((start + end)//2, 0.08), (end, -0.08)):
-        key_rotation(root, frame, (0, tilt, 0))
-        key_rotation(tail, frame, (0, -0.55 + (0.55 if frame == (start + end)//2 else -0.25), 0))
+    # Readable tail wag and alternating paw/leg movement.
+    mid = (start + end) // 2
+    for frame, angle in ((start, -0.55), (mid, 0.45), (end, -0.35)):
+        key_rotation(tail, frame, (0, angle, 0))
     for i, leg in enumerate(legs):
-        for frame, angle in ((start, -0.08), ((start + end)//2, 0.08), (end, -0.08)):
-            key_rotation(leg, frame, (0, angle if i % 2 == 0 else -angle, 0))
+        sign = 1 if i % 2 == 0 else -1
+        for frame, angle in ((start, -0.08 * sign), (mid, 0.12 * sign), (end, -0.08 * sign)):
+            key_rotation(leg, frame, (0, angle, 0))
+    for ear in ears:
+        for frame, angle in ((start, -0.35), (mid, -0.18), (end, -0.35)):
+            key_rotation(ear, frame, (0, angle, 0))
 
-    animate_visible(root, start, end, end)
+    animate_visible(root, start, end, total_frames)
     return root
 
 
-def make_girl(name, x, y, z, start, end):
-    """Create a recognizable child in a yellow raincoat with boots and red umbrella."""
+def make_girl(name, x, y, z, start, end, total_frames):
+    """Create a stylized child in a raincoat with boots and a red umbrella."""
     skin = material(f"{name}_Skin", (0.76, 0.43, 0.27))
     hair = material(f"{name}_CurlyBrownHair", (0.12, 0.045, 0.018))
     yellow = material(f"{name}_YellowRaincoat", (1.0, 0.62, 0.025), 0.48)
@@ -213,7 +275,6 @@ def make_girl(name, x, y, z, start, end):
     root = bpy.data.objects.new(f"{name}_GirlRoot", None)
     bpy.context.collection.objects.link(root)
     root.location = (x, y, z)
-
     coat = sphere(f"{name}_Raincoat", (0, 0, 0), (0.39, 0.26, 0.58), yellow)
     parent_to(coat, root, (0, 0, 1.05))
     head = sphere(f"{name}_Head", (0, 0, 0), (0.31, 0.29, 0.34), skin)
@@ -221,8 +282,8 @@ def make_girl(name, x, y, z, start, end):
     hair_cap = sphere(f"{name}_HairCap", (0, 0, 0), (0.33, 0.31, 0.22), hair)
     parent_to(hair_cap, root, (0.02, 0.015, 2.04))
     for side in (-1, 1):
-        curl = sphere(f"{name}_Curl_{side}", (0, 0, 0), (0.16, 0.15, 0.17), hair)
-        parent_to(curl, root, (0.02, side * 0.25, 1.91))
+        sphere(f"{name}_Curl_{side}", (0, 0, 0), (0.16, 0.15, 0.17), hair,
+               parent=root).location = (0.02, side * 0.25, 1.91)
         eye = sphere(f"{name}_Eye_{side}", (0, 0, 0), (0.035, 0.025, 0.045), dark)
         parent_to(eye, root, (0.13, side * 0.19, 1.84))
 
@@ -234,7 +295,6 @@ def make_girl(name, x, y, z, start, end):
         parent_to(boot, root, (0.06, side * 0.16, 0.13))
         legs.append(leg)
 
-    # Arms and umbrella are parented to the girl's root for a stable held-prop pose.
     arm = cylinder(f"{name}_UmbrellaArm", (0, 0, 0), 0.075, 0.55, yellow)
     parent_to(arm, root, (0.34, -0.02, 1.30))
     arm.rotation_euler[1] = -0.65
@@ -243,82 +303,201 @@ def make_girl(name, x, y, z, start, end):
     canopy = cone(f"{name}_RedUmbrellaCanopy", (0, 0, 0), 0.92, 0.30, red)
     parent_to(canopy, root, (0.75, -0.03, 2.95))
     canopy.rotation_euler[0] = math.pi
-    for frame, angle in ((start, 0.0), (end, -0.12)):
+
+    for frame, angle in ((start, 0.0), ((start + end) // 2, -0.08), (end, -0.03)):
         key_rotation(root, frame, (0, angle, 0))
-    animate_visible(root, start, end, end)
+    for i, leg in enumerate(legs):
+        sign = 1 if i == 0 else -1
+        for frame, angle in ((start, 0.0), ((start + end) // 2, 0.12 * sign), (end, 0.0)):
+            key_rotation(leg, frame, (0, angle, 0))
+    animate_visible(root, start, end, total_frames)
     return root
 
 
-def add_rain(start, end, count=100):
+def make_generic_character(name, spec, x, y, z, start, end, total_frames):
+    """Create a consistent stylized fallback person from CharacterSpec colours."""
+    skin = material(f"{name}_Skin", tuple(spec.skin_rgb))
+    clothes = material(f"{name}_Clothes", tuple(spec.clothing_rgb))
+    accent = material(f"{name}_Accent", tuple(spec.accent_rgb))
+    dark = material(f"{name}_Face", (0.025, 0.018, 0.014))
+    root = bpy.data.objects.new(f"{name}_Root", None)
+    bpy.context.collection.objects.link(root)
+    root.location = (x, y, z)
+    torso = sphere(f"{name}_Torso", (0, 0, 0), (0.43, 0.29, 0.65), clothes)
+    parent_to(torso, root, (0, 0, 1.05))
+    head = sphere(f"{name}_Head", (0, 0, 0), (0.32, 0.29, 0.36), skin)
+    parent_to(head, root, (0.02, 0, 1.88))
+    hair = sphere(f"{name}_Hair", (0, 0, 0), (0.33, 0.30, 0.19), accent)
+    parent_to(hair, root, (0.02, 0.02, 2.12))
+    for side in (-1, 1):
+        eye = sphere(f"{name}_Eye_{side}", (0, 0, 0), (0.035, 0.025, 0.045), dark)
+        parent_to(eye, root, (0.14, side * 0.18, 1.90))
+    limbs = []
+    for side in (-1, 1):
+        arm = cylinder(f"{name}_Arm_{side}", (0, 0, 0), 0.085, 0.72, skin)
+        parent_to(arm, root, (0.40, side * 0.03, 1.18))
+        arm.rotation_euler[1] = -0.25 if side == 1 else 0.25
+        leg = cylinder(f"{name}_Leg_{side}", (0, 0, 0), 0.10, 0.65, clothes)
+        parent_to(leg, root, (-0.02, side * 0.16, 0.36))
+        limbs.extend((arm, leg))
+    root.scale = (spec.scale, spec.scale, spec.scale)
+    animate_visible(root, start, end, total_frames)
+    return root
+
+
+def add_rain(start, end, total_frames, count=70):
     rain_mat = material("RainBlueWhite", (0.55, 0.72, 0.95), emission=0.35)
     for i in range(count):
         x = -7 + (i % 20) * 0.72
         y = -1.0 + ((i * 7) % 12) * 0.55
         z = 2.2 + (i % 9) * 0.55
-        drop = cylinder(f"RainDrop_{i}", (x, y, z), 0.012, 0.28, rain_mat, 6)
+        drop = cylinder(f"RainDrop_{start}_{i}", (x, y, z), 0.012, 0.28, rain_mat, 6)
         drop.rotation_euler[0] = math.radians(12)
         key_location(drop, start, (x, y, z))
         key_location(drop, end, (x - 0.25, y, z - 2.4))
-        animate_visible(drop, start, end, end)
+        animate_visible(drop, start, end, total_frames)
 
 
-def add_street_environment(index, start, end):
+def add_street_environment(index, start, end, total_frames):
     asphalt = material(f"WetStreet_{index}", (0.035, 0.055, 0.09), 0.18, metallic=0.25)
     wall = material(f"AlleyWall_{index}", (0.075, 0.09, 0.16), 0.85)
     pink = material(f"NeonPink_{index}", (0.95, 0.025, 0.32), emission=2.2)
     teal = material(f"NeonTeal_{index}", (0.02, 0.75, 0.85), emission=2.0)
     metal = material(f"AwningMetal_{index}", (0.12, 0.15, 0.19), 0.35, metallic=0.65)
-    ground = cube(f"RainyAlleyGround_{index}", (0, 1, -0.22), (18, 18, 0.4), asphalt, 0)
-    cube(f"AlleyLeftWall_{index}", (-7.8, 3, 2.2), (1, 14, 5), wall, 0)
-    cube(f"AlleyRightWall_{index}", (7.8, 3, 2.2), (1, 14, 5), wall, 0)
-    cube(f"Awning_{index}", (-2.7, -0.1, 2.3), (3.2, 2.2, 0.16), metal, 0.04)
-    cube(f"NeonPinkSign_{index}", (-6.9, 0.2, 3.0), (0.12, 1.6, 0.75), pink, 0.02)
-    cube(f"NeonTealSign_{index}", (6.9, 1.0, 3.1), (0.12, 1.8, 0.7), teal, 0.02)
+    objects = []
+    objects.append(cube(f"RainyAlleyGround_{index}", (0, 1, -0.22), (18, 18, 0.4), asphalt, 0))
+    objects.append(cube(f"AlleyLeftWall_{index}", (-7.8, 3, 2.2), (1, 14, 5), wall, 0))
+    objects.append(cube(f"AlleyRightWall_{index}", (7.8, 3, 2.2), (1, 14, 5), wall, 0))
+    objects.append(cube(f"Awning_{index}", (-2.7, -0.1, 2.3), (3.2, 2.2, 0.16), metal))
+    objects.append(cube(f"NeonPinkSign_{index}", (-6.9, 0.2, 3.0), (0.12, 1.6, 0.75), pink))
+    objects.append(cube(f"NeonTealSign_{index}", (6.9, 1.0, 3.1), (0.12, 1.8, 0.7), teal))
     for j, x in enumerate((-5.0, 4.7)):
         puddle = cylinder(f"Puddle_{index}_{j}", (x, -1.2, 0.015), 0.75, 0.018,
                           teal if j else pink, 48)
         puddle.scale.y = 0.42
+        objects.append(puddle)
     boxmat = material(f"Cardboard_{index}", (0.30, 0.16, 0.065))
-    cube(f"CardboardBox_{index}", (-3.4, -0.9, 0.22), (1.1, 0.8, 0.42), boxmat, 0.03)
-    add_rain(start, end, 90)
-    return ground
+    objects.append(cube(f"CardboardBox_{index}", (-3.4, -0.9, 0.22), (1.1, 0.8, 0.42), boxmat))
+    add_rain(start, end, total_frames, 70)
+    set_scene_visibility(objects, start, end, total_frames)
 
 
-def add_home_environment(index):
+def add_home_environment(index, start, end, total_frames):
     floor = material(f"HomeFloor_{index}", (0.34, 0.19, 0.10), 0.8)
     wall = material(f"HomeWall_{index}", (0.88, 0.65, 0.39), 0.9)
     rug = material(f"HomeRug_{index}", (0.55, 0.12, 0.08), 0.9)
     sofa = material(f"HomeSofa_{index}", (0.22, 0.30, 0.42), 0.85)
     window = material(f"WindowNight_{index}", (0.025, 0.06, 0.13), emission=0.25)
-    cube(f"HomeFloor_{index}", (0, 1, -0.22), (16, 14, 0.4), floor, 0)
-    cube(f"HomeBackWall_{index}", (0, 6.5, 2.4), (16, 0.3, 5), wall, 0)
-    cube(f"HomeSideWall_{index}", (-7.8, 1.5, 2.4), (0.3, 10, 5), wall, 0)
-    cube(f"HomeWindow_{index}", (2.7, 6.28, 2.9), (3.0, 0.08, 2.0), window, 0.03)
-    cube(f"HomeRug_{index}", (0, -0.4, 0.015), (5.5, 3.4, 0.06), rug, 0.12)
-    cube(f"HomeSofaBase_{index}", (-4.5, 2.0, 0.65), (2.7, 1.1, 0.7), sofa, 0.18)
-    cube(f"HomeSofaBack_{index}", (-4.5, 2.45, 1.35), (2.7, 0.35, 1.2), sofa, 0.18)
-    # Warm fireplace glow represented by an emissive firebox and orange area light.
+    objects = [
+        cube(f"HomeFloor_{index}", (0, 1, -0.22), (16, 14, 0.4), floor, 0),
+        cube(f"HomeBackWall_{index}", (0, 6.5, 2.4), (16, 0.3, 5), wall, 0),
+        cube(f"HomeSideWall_{index}", (-7.8, 1.5, 2.4), (0.3, 10, 5), wall, 0),
+        cube(f"HomeWindow_{index}", (2.7, 6.28, 2.9), (3.0, 0.08, 2.0), window),
+        cube(f"HomeRug_{index}", (0, -0.4, 0.015), (5.5, 3.4, 0.06), rug, 0.12),
+        cube(f"HomeSofaBase_{index}", (-4.5, 2.0, 0.65), (2.7, 1.1, 0.7), sofa, 0.18),
+        cube(f"HomeSofaBack_{index}", (-4.5, 2.45, 1.35), (2.7, 0.35, 1.2), sofa, 0.18),
+    ]
     fire = material(f"FireGlow_{index}", (1.0, 0.24, 0.025), emission=3.0)
-    cube(f"FireplaceOpening_{index}", (5.2, 6.25, 1.1), (1.7, 0.08, 1.5), fire, 0.04)
-    return floor
+    objects.append(cube(f"FireplaceOpening_{index}", (5.2, 6.25, 1.1), (1.7, 0.08, 1.5), fire))
+    set_scene_visibility(objects, start, end, total_frames)
 
 
-def add_camera(scene, total_frames, scene_count):
-    bpy.ops.object.camera_add(location=(5.8, -10.8, 5.2))
+def add_camera(scene):
+    bpy.ops.object.camera_add(location=(0, -10, 4.5))
     cam = bpy.context.object
     cam.name = "CineAI_Story_Camera"
     cam.data.lens = 48
     scene.camera = cam
-    for frame, loc, target in (
-        (1, (5.8, -10.8, 5.2), (0, 0.6, 1.2)),
-        (total_frames, (3.8, -9.2, 4.0), (0.2, 0.8, 1.2)),
-    ):
-        cam.location = loc
-        direction = Vector(target) - cam.location
-        cam.rotation_euler = direction.to_track_quat("-Z", "Y").to_euler()
-        cam.keyframe_insert(data_path="location", frame=frame)
-        cam.keyframe_insert(data_path="rotation_euler", frame=frame)
     return cam
+
+
+def camera_shot(camera, start, end, shot, focus=(0, 0.5, 1.1)):
+    """Apply a simple scene-specific camera composition and movement."""
+    presets = {
+        "wide": ((0.0, -12.5, 5.5), 38),
+        "medium": ((0.0, -9.0, 4.0), 48),
+        "close_up": ((0.9, -5.5, 2.8), 62),
+        "tracking": ((-3.0, -8.0, 3.8), 45),
+    }
+    loc, lens = presets.get(str(shot), presets["medium"])
+    camera.data.lens = lens
+    camera.data.keyframe_insert(data_path="lens", frame=start)
+    camera.location = loc
+    direction = Vector(focus) - camera.location
+    camera.rotation_euler = direction.to_track_quat("-Z", "Y").to_euler()
+    camera.keyframe_insert(data_path="location", frame=start)
+    camera.keyframe_insert(data_path="rotation_euler", frame=start)
+    # A restrained push-in during the shot.
+    end_loc = (loc[0] * 0.94, loc[1] * 0.94, loc[2] * 0.97)
+    camera.location = end_loc
+    direction = Vector(focus) - camera.location
+    camera.rotation_euler = direction.to_track_quat("-Z", "Y").to_euler()
+    camera.keyframe_insert(data_path="location", frame=end)
+    camera.keyframe_insert(data_path="rotation_euler", frame=end)
+    camera.data.keyframe_insert(data_path="lens", frame=end)
+    smooth_action(camera)
+
+
+def scene_is_home(text):
+    words = ("home", "living room", "fireplace", "indoors", "inside the house", "bedroom")
+    return any(word in text.lower() for word in words)
+
+
+def get_scene_text(item):
+    return " ".join(str(item.get(key, "") or "") for key in (
+        "title", "description", "visual", "visual_prompt", "narration", "action"
+    ))
+
+
+def make_scene_title(title, index, start, end, total_frames):
+    data = bpy.data.curves.new(f"SceneTitleData_{index}", "FONT")
+    data.body = str(title)[:48]
+    data.size = 0.30
+    data.extrude = 0.003
+    obj = bpy.data.objects.new(f"SceneTitle_{index}", data)
+    bpy.context.collection.objects.link(obj)
+    obj.location = (-5.5, -0.8, 4.3)
+    obj.rotation_euler = (math.radians(75), 0, 0)
+    data.materials.append(material(f"TitleMat_{index}", (1.0, 0.82, 0.48), emission=0.4))
+    animate_visible(obj, start, end, total_frames)
+
+
+def build_character_for_key(key, spec, index, start, end, total_frames, is_home):
+    """Choose a recognisable procedural model for known puppy/child roles."""
+    name = f"Scene{index + 1}_{spec.display_name.replace(' ', '_')}"
+    role_text = f"{spec.role} {spec.description} {spec.outfit}".lower()
+    key_text = f"{key} {spec.display_name}".lower()
+    if any(word in key_text + " " + role_text for word in ("puppy", "dog", "pip")):
+        return make_puppy(name, -1.4 if not is_home else -0.9, -1.0, 0,
+                          start, end, total_frames)
+    if any(word in key_text + " " + role_text for word in ("girl", "child", "mother", "lila")):
+        return make_girl(name, 2.0 if not is_home else 1.1, -0.7, 0,
+                         start, end, total_frames)
+    x = -1.6 if key == "first" else 1.8
+    return make_generic_character(name, spec, x, -0.7, 0, start, end, total_frames)
+
+
+def execute_scene_actions(plan, roots_by_key, start, end):
+    """Execute planner actions using the existing animation_library dispatcher."""
+    if not isinstance(plan, dict):
+        return
+    for action_item in plan.get("characters", []) or []:
+        if not isinstance(action_item, dict):
+            continue
+        key = str(action_item.get("character", ""))
+        root = roots_by_key.get(key)
+        if root is None:
+            continue
+        action = str(action_item.get("action", "idle"))
+        try:
+            distance = 1.1 if action == "walk" else 1.8
+            applied = apply_action(root, action, start, end, distance=distance)
+            if not applied:
+                print(f"CINEAI_ACTION_SKIPPED character={key} action={action}", flush=True)
+            else:
+                print(f"CINEAI_ACTION_APPLIED character={key} action={action}", flush=True)
+        except Exception as exc:
+            print(f"CINEAI_ACTION_WARNING character={key} action={action}: {exc}", flush=True)
 
 
 def main():
@@ -335,7 +514,7 @@ def main():
     height = clamp(height, 180, 1080)
 
     story = json.loads(story_path.read_text(encoding="utf-8"))
-    scenes = (story.get("scenes") or [])[:8]
+    scenes = [item for item in (story.get("scenes") or [])[:8] if isinstance(item, dict)]
     if not scenes:
         raise RuntimeError("No scenes supplied in story.json")
 
@@ -364,7 +543,10 @@ def main():
         pass
 
     scene.view_settings.view_transform = "Standard"
-    scene.view_settings.look = "Medium High Contrast"
+    try:
+        scene.view_settings.look = "Medium High Contrast"
+    except Exception:
+        pass
     world = bpy.data.worlds.new("CineAI_World") if not scene.world else scene.world
     scene.world = world
     world.use_nodes = True
@@ -374,80 +556,117 @@ def main():
         bg.inputs["Strength"].default_value = 0.45
 
     bpy.ops.object.light_add(type="AREA", location=(-3, -4, 7))
-    key = bpy.context.object
-    key.data.energy = 1250
-    key.data.shape = "DISK"
-    key.data.size = 6
+    key_light = bpy.context.object
+    key_light.name = "CineAI_KeyLight"
+    key_light.data.energy = 1250
+    key_light.data.shape = "DISK"
+    key_light.data.size = 6
     bpy.ops.object.light_add(type="AREA", location=(4, 2, 5))
-    fill = bpy.context.object
-    fill.data.energy = 600
-    fill.data.size = 5
+    fill_light = bpy.context.object
+    fill_light.name = "CineAI_FillLight"
+    fill_light.data.energy = 600
+    fill_light.data.size = 5
 
     frames_per_scene = max(2, seconds * fps)
     total_frames = frames_per_scene * len(scenes)
     scene.frame_start = 1
     scene.frame_end = total_frames
-    add_camera(scene, total_frames, len(scenes))
+    camera = add_camera(scene)
+
+    # Build one story-level character registry and one action plan.
+    specs = []
+    action_plan = {"scenes": []}
+    if CINEAI_MODULES_AVAILABLE:
+        try:
+            specs = list_character_specs(story)
+            action_plan = plan_story(story)
+            print(
+                f"CINEAI_PLANNER_READY characters={len(specs)} "
+                f"planned_scenes={len(action_plan.get('scenes', []))}",
+                flush=True,
+            )
+        except Exception as exc:
+            print(f"CINEAI_PLANNER_WARNING: {exc}", flush=True)
+
+    if not specs:
+        # Fallback character entries for stories without a structured character bible.
+        try:
+            raw = story.get("characters") or story.get("character_bible") or []
+            if isinstance(raw, dict):
+                raw = [{"name": k, **(v if isinstance(v, dict) else {})} for k, v in raw.items()]
+            for entry in raw if isinstance(raw, list) else []:
+                if isinstance(entry, dict) and entry.get("name"):
+                    specs.append(get_character_spec(entry["name"], entry))
+        except Exception:
+            pass
 
     for index, item in enumerate(scenes):
         start = index * frames_per_scene + 1
         end = (index + 1) * frames_per_scene
-        description = " ".join(
-            str(item.get(k, "")) for k in ("title", "description", "visual", "visual_prompt")
-        ).lower()
-        is_home = any(word in description for word in ("home", "living room", "fireplace", "indoors"))
+        text = get_scene_text(item)
+        is_home = scene_is_home(text)
+
         if is_home:
-            add_home_environment(index)
+            add_home_environment(index, start, end, total_frames)
         else:
-            add_street_environment(index, start, end)
+            add_street_environment(index, start, end, total_frames)
 
-        # For Rainy Paws, explicitly stage the puppy and girl. For other stories,
-        # this renderer remains a stylized prototype and can be extended with assets.
-        if any(word in description for word in ("puppy", "pip", "dog", "paws", "rain")):
-            puppy = make_puppy(f"Scene{index+1}_Pip", -1.6 if not is_home else -0.8, -1.0, 0, start, end)
-            if is_home:
-                girl = make_girl(f"Scene{index+1}_Lila", 1.2, -0.8, 0, start, end)
-                # Lila leans slightly toward Pip in the home scene.
-                key_rotation(girl, start, (0, 0.0, 0))
-                key_rotation(girl, end, (0, -0.10, 0))
-            else:
-                # Pip's body gently trembles under the rain.
-                key_rotation(puppy, start, (0, -0.08, 0))
-                key_rotation(puppy, end, (0, 0.08, 0))
-                girl = make_girl(f"Scene{index+1}_Lila", 2.0, -0.7, 0, start, end)
-        else:
-            # Generic fallback for stories that do not describe a puppy.
-            fallback_mat = material(f"FallbackActor_{index}", (0.25, 0.48, 0.72))
-            sphere(f"FallbackActor_{index}", (0, 0, 1.0), (0.45, 0.35, 0.9), fallback_mat)
+        scene_plan = {}
+        planned_scenes = action_plan.get("scenes", []) if isinstance(action_plan, dict) else []
+        if index < len(planned_scenes) and isinstance(planned_scenes[index], dict):
+            scene_plan = planned_scenes[index]
 
-        title = str(item.get("title") or f"Scene {index+1}")[:48]
-        text_data = bpy.data.curves.new(f"SceneTitle_{index}", "FONT")
-        text_data.body = title
-        text_data.size = 0.32
-        text_obj = bpy.data.objects.new(f"SceneTitle_{index}", text_data)
-        bpy.context.collection.objects.link(text_obj)
-        text_obj.location = (-5.5, -0.8, 4.3)
-        text_obj.rotation_euler = (math.radians(75), 0, 0)
-        text_data.materials.append(material(f"TitleMat_{index}", (1.0, 0.82, 0.48), emission=0.4))
-        animate_visible(text_obj, start, end, total_frames)
+        # Resolve the characters named in the planner, then create only those actors.
+        roots_by_key = {}
+        mentioned_keys = [
+            str(entry.get("character"))
+            for entry in (scene_plan.get("characters", []) or [])
+            if isinstance(entry, dict) and entry.get("character")
+        ]
+        if not mentioned_keys and specs:
+            mentioned_keys = [spec.key for spec in specs[:2]]
+
+        spec_by_key = {spec.key: spec for spec in specs}
+        for key in mentioned_keys[:4]:
+            spec = spec_by_key.get(key)
+            if spec is None:
+                # Resolve names from scene text where possible; otherwise create stable generic spec.
+                try:
+                    spec = get_character_spec(key.replace("_", " ").title())
+                except Exception:
+                    continue
+            root = build_character_for_key(
+                key, spec, index, start, end, total_frames, is_home
+            )
+            roots_by_key[key] = root
+
+        # If no character data exists, retain a visible but clearly labelled fallback actor.
+        if not roots_by_key:
+            fallback_spec = get_character_spec("Story Character")
+            root = make_generic_character(
+                f"Scene{index + 1}_StoryCharacter", fallback_spec,
+                0, -0.7, 0, start, end, total_frames
+            )
+            roots_by_key["story_character"] = root
+
+        execute_scene_actions(scene_plan, roots_by_key, start, end)
+
+        camera_mode = str(scene_plan.get("camera") or "medium")
+        focus = (0.0, 0.0, 1.2)
+        camera_shot(camera, start, end, camera_mode, focus)
+        make_scene_title(item.get("title") or f"Scene {index + 1}",
+                         index, start, end, total_frames)
 
         print(
-            f"CINEAI_SCENE_READY index={index+1} title={title!r} "
-            f"setting={'home' if is_home else 'street'}",
+            f"CINEAI_SCENE_READY index={index + 1} "
+            f"title={str(item.get('title') or '')[:48]!r} "
+            f"setting={'home' if is_home else 'street'} "
+            f"actors={len(roots_by_key)} camera={camera_mode}",
             flush=True,
         )
 
     for obj in bpy.data.objects:
-        anim = obj.animation_data
-        if anim and anim.action:
-            try:
-                for curve in anim.action.fcurves:
-                    for point in curve.keyframe_points:
-                        point.interpolation = "BEZIER"
-                        point.handle_left_type = "AUTO_CLAMPED"
-                        point.handle_right_type = "AUTO_CLAMPED"
-            except Exception:
-                pass
+        smooth_action(obj)
 
     scene.frame_set(1)
     output_path.parent.mkdir(parents=True, exist_ok=True)
