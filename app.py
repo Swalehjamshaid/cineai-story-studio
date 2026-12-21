@@ -72,8 +72,8 @@ with st.sidebar:
     st.divider()
 
     st.markdown("**Production setup**")
-    scene_count = st.slider("Scenes", 2, min(8, settings.max_scenes), 4)
-    scene_seconds = st.slider("Duration per scene", 3, 8, 5)
+    scene_count = st.slider("Scenes", 2, min(8, settings.max_scenes), 2)
+    scene_seconds = st.slider("Duration per scene", 2, 8, 3)
 
     production_engine = st.selectbox(
         "Production engine",
@@ -108,7 +108,7 @@ with st.sidebar:
             index=0,
             help="Start with 640 × 360 on CPU to keep Railway render times manageable.",
         )
-        blender_fps = st.selectbox("Frames per second", [12, 24], index=0)
+        blender_fps = st.selectbox("Frames per second", [8, 12, 24], index=0)
         st.caption("Blender renders on the Railway application container CPU.")
     else:
         blender_resolution = "640 × 360"
@@ -265,8 +265,8 @@ if story:
 
     if selected_engine == "Blender 3D Movie":
         st.info(
-            "Blender 3D rendering is selected. The Blender engine module must be added "
-            "at cineai/engines/blender_renderer.py before this option can render."
+            "Fast preview defaults: 2 scenes, 3 seconds per scene, 8 FPS and 640 × 360. "
+            "Higher scene counts, frame rates and resolutions take longer to render."
         )
     else:
         st.info(
@@ -289,9 +289,8 @@ if story:
             st.error("Please confirm your screenplay review.")
         else:
             try:
-                with st.spinner(
-                    "Rendering your film. Please keep this page open..."
-                ):
+                progress = st.progress(0, text="Preparing your movie...")
+                with st.spinner("Rendering your film. Please keep this page open..."):
                     with tempfile.TemporaryDirectory(prefix="cineai-") as tmp:
                         output = Path(tmp) / "cineai_movie.mp4"
 
@@ -311,14 +310,17 @@ if story:
                                 else (640, 360)
                             )
 
+                            progress.progress(10, text="Starting Blender renderer...")
                             render_3d_movie(
                                 story=story,
                                 output_path=output,
-                                scene_seconds=int(cfg.get("scene_seconds", 5)),
-                                fps=int(cfg.get("blender_fps", 12)),
+                                scene_seconds=int(cfg.get("scene_seconds", 3)),
+                                fps=int(cfg.get("blender_fps", 8)),
                                 width=width,
                                 height=height,
+                                threads=2,
                             )
+                            progress.progress(95, text="Finalizing MP4...")
                         else:
                             render_movie(
                                 story,
@@ -332,6 +334,7 @@ if story:
                             raise RuntimeError("The renderer did not create a valid MP4 file.")
 
                         video = output.read_bytes()
+                progress.progress(100, text="Movie ready")
 
                 job_id = None
                 if db_ready:
@@ -348,6 +351,8 @@ if story:
                 st.success("Your film has been rendered.")
 
             except Exception as exc:
+                if "progress" in locals():
+                    progress.empty()
                 if db_ready:
                     try:
                         save_job(
