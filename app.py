@@ -77,9 +77,9 @@ with st.sidebar:
     st.divider()
     st.caption("CPU-friendly • No paid video API")
     if db_ready:
-        st.success("Database connected", icon="✓")
+        st.success("Database connected")
     else:
-        st.warning("Database unavailable", icon="⚠️")
+        st.warning("Database unavailable. Check the Railway DATABASE_URL and PostgreSQL service status.")
 
 main_col, info_col = st.columns([1.35,.65], gap="large")
 with main_col:
