@@ -9,44 +9,44 @@ ENV BLENDER_OUTPUT_DIR=/app/renders
 WORKDIR /app
 
 # Install Blender, FFmpeg and eSpeak NG with voice data
-RUN apt-get update && apt-get install -y --no-install-recommends 
-    blender 
-    ffmpeg 
-    espeak-ng 
-    espeak-ng-data 
-    fonts-dejavu-core 
-    libglib2.0-0 
-    libgomp1 
-    libgl1 
-    libegl1 
-    libxrender1 
-    libxkbcommon0 
-    libsm6 
-    libice6 
-    ca-certificates 
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    blender \
+    ffmpeg \
+    espeak-ng \
+    espeak-ng-data \
+    fonts-dejavu-core \
+    libglib2.0-0 \
+    libgomp1 \
+    libgl1 \
+    libegl1 \
+    libxrender1 \
+    libxkbcommon0 \
+    libsm6 \
+    libice6 \
+    ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
 # Verify required production tools
-RUN blender --version 
-    && ffmpeg -version 
-    && espeak-ng --version 
+RUN blender --version \
+    && ffmpeg -version \
+    && espeak-ng --version \
     && espeak-ng --voices=en
 
 # Install Python dependencies
 COPY requirements.txt .
 
-RUN python -m pip install --upgrade pip 
+RUN python -m pip install --upgrade pip \
     && pip install -r requirements.txt
 
 # Copy CineAI application
 COPY . .
 
 # Create application user and writable directories
-RUN useradd --create-home --uid 10001 cineai 
-    && mkdir -p /app/exports 
-                /app/assets 
-                /app/renders 
-                /app/temp 
+RUN useradd --create-home --uid 10001 cineai \
+    && mkdir -p /app/exports \
+                /app/assets \
+                /app/renders \
+                /app/temp \
     && chown -R cineai:cineai /app
 
 USER cineai
