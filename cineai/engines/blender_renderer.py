@@ -27,16 +27,55 @@ def _find_executable(configured: str, label: str) -> str:
 
 
 def _run(command: list[str], timeout: int, label: str) -> subprocess.CompletedProcess:
+    """Run a media command and expose useful diagnostics in Railway Deploy Logs."""
     try:
         result = subprocess.run(
             command, capture_output=True, text=True, timeout=timeout, check=False
         )
     except subprocess.TimeoutExpired as exc:
-        raise RuntimeError(f"{label} exceeded its {timeout}-second time limit.") from exc
+        partial = exc.stderr or exc.stdout or ""
+        if isinstance(partial, bytes):
+            partial = partial.decode("utf-8", errors="replace")
+        raise RuntimeError(
+            f"{label} exceeded its {timeout}-second time limit. "
+            f"Last output: {str(partial)[-5000:]}"
+        ) from exc
+
+    stdout = result.stdout or ""
+    stderr = result.stderr or ""
+    if stdout.strip():
+        print(f"[{label}] STDOUT:\n{stdout[-5000:]}", flush=True)
+    if stderr.strip():
+        print(f"[{label}] STDERR:\n{stderr[-5000:]}", flush=True)
+
     if result.returncode != 0:
-        log = ((result.stdout or "") + "\n" + (result.stderr or ""))[-7000:]
+        log = (stdout + "\n" + stderr)[-10000:]
         raise RuntimeError(f"{label} failed (exit {result.returncode}):\n{log}")
     return result
+
+
+def _locate_blender_output(expected: Path, search_root: Path) -> Path | None:
+    """Find Blender's MP4 if the installed Blender build appended an extension."""
+    if expected.is_file() and expected.stat().st_size >= 1024:
+        return expected
+
+    candidates = []
+    for candidate in search_root.rglob("*"):
+        if not candidate.is_file() or candidate.suffix.lower() != ".mp4":
+            continue
+        try:
+            size = candidate.stat().st_size
+            modified = candidate.stat().st_mtime
+        except OSError:
+            continue
+        if size >= 1024:
+            candidates.append((candidate.name.startswith(expected.stem), modified, size, candidate))
+
+    if not candidates:
+        return None
+
+    candidates.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
+    return candidates[0][3]
 
 
 def _make_silent_wav(path: Path, duration_sec: float, ffmpeg: str) -> Path:
@@ -145,11 +184,42 @@ def render_3d_movie(
             str(safe_width), str(safe_height),
         ]
         timeout = max(300, len(scenes) * safe_seconds * safe_fps * 12)
+        print(
+            "[CineAI] Starting Blender:",
+            f"executable={blender}",
+            f"scene_script={SCENE_SCRIPT}",
+            f"expected_output={silent_video}",
+            f"timeout={timeout}s",
+            flush=True,
+        )
         _run(command, timeout, "Blender rendering")
 
-        if not silent_video.is_file() or silent_video.stat().st_size < 1024:
-            raise RuntimeError("Blender did not produce a valid video.")
+        rendered_video = _locate_blender_output(silent_video, temp)
+        if rendered_video is None:
+            found_files = [
+                f"{p.relative_to(temp)} ({p.stat().st_size} bytes)"
+                for p in temp.rglob("*")
+                if p.is_file()
+            ]
+            raise RuntimeError(
+                "Blender exited without producing a usable MP4. "
+                f"Expected: {silent_video}. Files found in render folder: "
+                f"{found_files or 'none'}. Check the Blender STDERR/STDOUT above "
+                "for the underlying render error."
+            )
 
+        if rendered_video != silent_video:
+            print(
+                f"[CineAI] Blender output filename was {rendered_video.name}; "
+                f"normalizing to {silent_video.name}.",
+                flush=True,
+            )
+            shutil.copy2(rendered_video, silent_video)
+
+        print(
+            f"[CineAI] Blender MP4 verified: {silent_video.stat().st_size} bytes",
+            flush=True,
+        )
         _report(len(scenes), "Blender render complete")
 
         # -------- Narration (optional, failure tolerant) --------
@@ -229,7 +299,7 @@ def render_3d_movie(
                     try:
                         make_caption_png(
                             narration, lang, cap_path,
-                            safe_width, height=150,
+                            safe_width, height=min(150, max(90, safe_height // 3)),
                         )
                         if cap_path.is_file():
                             caption_pngs.append(cap_path)
