@@ -89,14 +89,31 @@ with st.sidebar:
 
     language = st.selectbox(
         "Narration language",
-        ["English", "Urdu", "Arabic", "French", "Spanish"],
+        [
+            "Auto-detect from story script",
+            "English", "Urdu", "Arabic", "French", "Spanish",
+            "German", "Hindi", "Persian", "Russian", "Chinese",
+            "Japanese", "Turkish", "Italian", "Portuguese", "Bengali",
+        ],
+        help="Auto-detect selects a voice from the script. For Urdu and Arabic, choose the language explicitly when the writing system could be ambiguous.",
     )
     language_code = {
+        "Auto-detect from story script": "auto",
         "English": "en",
         "Urdu": "ur",
         "Arabic": "ar",
         "French": "fr",
         "Spanish": "es",
+        "German": "de",
+        "Hindi": "hi",
+        "Persian": "fa",
+        "Russian": "ru",
+        "Chinese": "zh",
+        "Japanese": "ja",
+        "Turkish": "tr",
+        "Italian": "it",
+        "Portuguese": "pt",
+        "Bengali": "bn",
     }[language]
 
     if production_engine == "Blender 3D Movie":
@@ -319,6 +336,7 @@ if story:
                                 width=width,
                                 height=height,
                                 threads=2,
+                                language=cfg.get("language", "auto"),
                             )
                             progress.progress(95, text="Finalizing MP4...")
                         else:
