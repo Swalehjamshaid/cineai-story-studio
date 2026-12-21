@@ -1,47 +1,78 @@
-import os, json, uuid, subprocess, tempfile, shutil
+import os
+import json
+import uuid
+import base64
+import subprocess
+import shutil
 from pathlib import Path
-from datetime import datetime, timezone
 
 import streamlit as st
 from PIL import Image, ImageDraw
 from gtts import gTTS
+from groq import Groq
 from openai import OpenAI
 from sqlalchemy import create_engine, text
-from sqlalchemy.exc import SQLAlchemyError
+
+# ---------------------------------------------------------------------
+# CineAI Story Studio
+# Groq: screenplay/story/scene prompts
+# OpenAI Images: optional scene artwork
+# gTTS: narration
+# FFmpeg: MP4 assembly
+# Railway PostgreSQL: project records
+# ---------------------------------------------------------------------
 
 APP_NAME = "CineAI Story Studio"
 DATA_DIR = Path(os.getenv("DATA_DIR", "/tmp/cineai"))
 DATA_DIR.mkdir(parents=True, exist_ok=True)
-DATABASE_URL = os.getenv("DATABASE_URL", "")
-OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "")
-OPENAI_TEXT_MODEL = os.getenv("OPENAI_TEXT_MODEL", "gpt-4.1-mini")
-OPENAI_IMAGE_MODEL = os.getenv("OPENAI_IMAGE_MODEL", "gpt-image-1")
+
+DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
+GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
+GROQ_MODEL = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile").strip()
+
+OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "").strip()
+OPENAI_IMAGE_MODEL = os.getenv("OPENAI_IMAGE_MODEL", "gpt-image-1").strip()
+
+LANGUAGE_CODES = {
+    "English": "en",
+    "Urdu": "ur",
+    "Spanish": "es",
+    "French": "fr",
+    "Arabic": "ar",
+}
 
 st.set_page_config(page_title=APP_NAME, page_icon="🎬", layout="wide")
 
-def db_engine():
+
+# ----------------------------- Database ------------------------------
+
+def get_database_engine():
     if not DATABASE_URL:
         return None
+
     url = DATABASE_URL
     if url.startswith("postgres://"):
         url = url.replace("postgres://", "postgresql+psycopg://", 1)
     elif url.startswith("postgresql://") and "+psycopg" not in url:
         url = url.replace("postgresql://", "postgresql+psycopg://", 1)
-    return create_engine(url, pool_pre_ping=True)
+
+    return create_engine(url, pool_pre_ping=True, pool_recycle=300)
+
 
 def init_db():
-    eng = db_engine()
-    if eng is None:
-        return False, "DATABASE_URL is not set; projects will be available for this session only."
+    engine = get_database_engine()
+    if engine is None:
+        return False, "DATABASE_URL is not configured. Projects will not be saved permanently."
+
     try:
-        with eng.begin() as conn:
-            conn.execute(text("""
+        with engine.begin() as connection:
+            connection.execute(text("""
                 CREATE TABLE IF NOT EXISTS cineai_projects (
                     id VARCHAR(36) PRIMARY KEY,
                     title TEXT NOT NULL,
                     prompt TEXT NOT NULL,
                     language VARCHAR(40) NOT NULL,
-                    style VARCHAR(80) NOT NULL,
+                    style VARCHAR(100) NOT NULL,
                     duration_seconds INTEGER NOT NULL,
                     script_json JSONB,
                     video_path TEXT,
@@ -49,186 +80,441 @@ def init_db():
                 )
             """))
         return True, "Railway PostgreSQL connected."
-    except Exception as e:
-        return False, f"Database connection issue: {e}"
+    except Exception as exc:
+        return False, f"Database connection issue: {exc}"
 
-def make_script(prompt, language, style, duration, client):
-    instructions = f"""
-Create a short animated story production plan in {language}.
-Style: {style}. Target duration: {duration} seconds.
-Return ONLY valid JSON with this structure:
-{{
- "title": "short title",
- "logline": "one sentence",
- "narration": "complete narration text",
- "scenes": [
-  {{
-   "scene_number": 1,
-   "duration_seconds": 12,
-   "visual_prompt": "detailed image prompt, no text in image",
-   "narration": "spoken narration for this scene"
-  }}
- ]
-}}
-Use 4 to 8 scenes. Keep the story coherent, family-friendly, original, visually specific.
-Do not imitate any living artist or copyrighted franchise. Keep total scene durations near target.
-"""
-    response = client.chat.completions.create(
-        model=OPENAI_TEXT_MODEL,
-        messages=[
-            {"role":"system","content":instructions},
-            {"role":"user","content":prompt}
-        ],
-        response_format={"type":"json_object"},
-        temperature=0.8,
-    )
-    return json.loads(response.choices[0].message.content)
-
-def create_placeholder(path, title, scene_no, prompt):
-    img = Image.new("RGB", (1280, 720), (28, 38, 62))
-    d = ImageDraw.Draw(img)
-    d.rounded_rectangle((60, 60, 1220, 660), radius=35, fill=(47, 67, 100), outline=(120,160,210), width=4)
-    d.text((100, 110), title[:70], fill="white")
-    d.text((100, 190), f"Scene {scene_no}", fill=(230,230,240))
-    words = prompt[:180]
-    d.text((100, 260), words, fill=(220,230,245))
-    d.text((100, 610), "Demo artwork — configure OPENAI_API_KEY for AI images", fill=(255,220,150))
-    img.save(path)
-
-def generate_scene_image(client, prompt, path):
-    result = client.images.generate(
-        model=OPENAI_IMAGE_MODEL,
-        prompt=prompt + ". Cinematic original 3D animated film still, clear composition, no words, no captions.",
-        size="1536x1024",
-    )
-    import base64
-    raw = base64.b64decode(result.data[0].b64_json)
-    Path(path).write_bytes(raw)
-
-def make_video(project_dir, script, use_ai_images, client):
-    scene_files, audio_files = [], []
-    for idx, scene in enumerate(script["scenes"], start=1):
-        image_path = project_dir / f"scene_{idx:02d}.png"
-        audio_path = project_dir / f"scene_{idx:02d}.mp3"
-        if use_ai_images:
-            generate_scene_image(client, scene["visual_prompt"], image_path)
-        else:
-            create_placeholder(image_path, script["title"], idx, scene["visual_prompt"])
-        narration = (scene.get("narration") or "").strip()
-        if narration:
-            gTTS(text=narration, lang="en" if st.session_state.language == "English" else "en").save(str(audio_path))
-        else:
-            gTTS(text=script["title"], lang="en").save(str(audio_path))
-        scene_files.append(image_path)
-        audio_files.append(audio_path)
-
-    # Render each scene to MP4 with a still image and narration; concatenate with FFmpeg.
-    ffmpeg = shutil.which("ffmpeg")
-    if not ffmpeg:
-        raise RuntimeError("FFmpeg is not installed in this runtime.")
-    clips = []
-    for idx, (img, aud) in enumerate(zip(scene_files, audio_files), start=1):
-        clip = project_dir / f"clip_{idx:02d}.mp4"
-        cmd = [ffmpeg, "-y", "-loop", "1", "-i", str(img), "-i", str(aud),
-               "-c:v", "libx264", "-tune", "stillimage", "-c:a", "aac",
-               "-b:a", "192k", "-pix_fmt", "yuv420p", "-shortest",
-               "-vf", "scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2,format=yuv420p",
-               str(clip)]
-        subprocess.run(cmd, check=True, capture_output=True)
-        clips.append(clip)
-    concat_file = project_dir / "concat.txt"
-    concat_file.write_text("".join(f"file '{p.as_posix()}'\n" for p in clips), encoding="utf-8")
-    output = project_dir / "final_story.mp4"
-    subprocess.run([ffmpeg, "-y", "-f", "concat", "-safe", "0", "-i", str(concat_file),
-                    "-c", "copy", str(output)], check=True, capture_output=True)
-    return output
 
 def save_project(project_id, title, prompt, language, style, duration, script, video_path):
-    eng = db_engine()
-    if eng is None:
+    engine = get_database_engine()
+    if engine is None:
         return
-    with eng.begin() as conn:
-        conn.execute(text("""
+
+    with engine.begin() as connection:
+        connection.execute(text("""
             INSERT INTO cineai_projects
-            (id,title,prompt,language,style,duration_seconds,script_json,video_path)
-            VALUES (:id,:title,:prompt,:language,:style,:duration,:script,:video)
-            ON CONFLICT (id) DO UPDATE SET script_json=EXCLUDED.script_json, video_path=EXCLUDED.video_path
+                (id, title, prompt, language, style, duration_seconds, script_json, video_path)
+            VALUES
+                (:id, :title, :prompt, :language, :style, :duration,
+                 CAST(:script AS JSONB), :video_path)
+            ON CONFLICT (id) DO UPDATE SET
+                script_json = EXCLUDED.script_json,
+                video_path = EXCLUDED.video_path
         """), {
-            "id": project_id, "title": title, "prompt": prompt, "language": language,
-            "style": style, "duration": duration, "script": json.dumps(script), "video": str(video_path)
+            "id": project_id,
+            "title": title,
+            "prompt": prompt,
+            "language": language,
+            "style": style,
+            "duration": duration,
+            "script": json.dumps(script, ensure_ascii=False),
+            "video_path": str(video_path),
         })
 
+
+# -------------------------- AI screenplay ----------------------------
+
+def make_script(prompt, language, style, duration, groq_client):
+    """Generate a structured, original story using Groq."""
+    system_prompt = f"""
+You are a professional animated-film screenwriter and storyboard planner.
+
+Create an original, family-friendly animated story in {language}.
+Visual direction: {style}.
+Target video duration: approximately {duration} seconds.
+
+Return ONLY valid JSON with exactly this general structure:
+{{
+  "title": "short memorable title",
+  "logline": "one-sentence story summary",
+  "narration": "complete narration",
+  "scenes": [
+    {{
+      "scene_number": 1,
+      "duration_seconds": 12,
+      "visual_prompt": "specific cinematic image prompt for this scene",
+      "narration": "spoken narration for this scene",
+      "camera_direction": "subtle camera movement suggestion"
+    }}
+  ]
+}}
+
+Requirements:
+- Create 4 to 8 scenes.
+- Make the scenes form a clear beginning, middle, and satisfying ending.
+- Keep the total scene duration close to the requested duration.
+- Keep the same main characters visually consistent in every scene.
+- Repeat each important character's defining appearance in relevant visual prompts.
+- Describe setting, lighting, composition, emotion, and action in every visual prompt.
+- Do not request text, subtitles, logos, watermarks, or written words inside images.
+- Write narration in the requested language.
+- Do not imitate copyrighted franchises or living artists.
+- Return valid JSON only, with no Markdown fences.
+"""
+
+    response = groq_client.chat.completions.create(
+        model=GROQ_MODEL,
+        messages=[
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": prompt},
+        ],
+        response_format={"type": "json_object"},
+        temperature=0.75,
+    )
+
+    raw = response.choices[0].message.content
+    script = json.loads(raw)
+
+    # Validate and normalize the model response so downstream rendering is reliable.
+    if not isinstance(script, dict) or not isinstance(script.get("scenes"), list):
+        raise ValueError("Groq returned an invalid screenplay structure.")
+
+    scenes = script["scenes"][:8]
+    if len(scenes) < 2:
+        raise ValueError("Groq returned too few scenes. Please try another story prompt.")
+
+    normalized = []
+    for index, scene in enumerate(scenes, start=1):
+        if not isinstance(scene, dict):
+            continue
+        visual_prompt = str(scene.get("visual_prompt", "")).strip()
+        narration = str(scene.get("narration", "")).strip()
+        if not visual_prompt:
+            visual_prompt = f"Cinematic {style} scene based on: {prompt}"
+        if not narration:
+            narration = str(script.get("narration", prompt)).strip()
+
+        normalized.append({
+            "scene_number": index,
+            "duration_seconds": max(3, int(scene.get("duration_seconds", duration // len(scenes)))),
+            "visual_prompt": visual_prompt,
+            "narration": narration,
+            "camera_direction": str(scene.get("camera_direction", "Slow cinematic push-in")),
+        })
+
+    if not normalized:
+        raise ValueError("Groq did not provide usable scenes.")
+
+    script["scenes"] = normalized
+    script["title"] = str(script.get("title") or "Your Animated Story")
+    script["logline"] = str(script.get("logline") or prompt)
+    script["narration"] = str(script.get("narration") or " ".join(
+        scene["narration"] for scene in normalized
+    ))
+    return script
+
+
+# ----------------------------- Artwork --------------------------------
+
+def create_placeholder(path, title, scene_no, prompt):
+    """Fallback artwork for testing when no image provider key is configured."""
+    image = Image.new("RGB", (1280, 720), (28, 38, 62))
+    draw = ImageDraw.Draw(image)
+    draw.rounded_rectangle(
+        (55, 55, 1225, 665),
+        radius=32,
+        fill=(47, 67, 100),
+        outline=(120, 160, 210),
+        width=4,
+    )
+    draw.text((95, 105), title[:70], fill="white")
+    draw.text((95, 180), f"Scene {scene_no}", fill=(230, 230, 240))
+    draw.text((95, 250), prompt[:180], fill=(220, 230, 245))
+    draw.text((95, 610), "Demo artwork — add OPENAI_API_KEY for generated images",
+              fill=(255, 220, 150))
+    image.save(path)
+
+
+def generate_scene_image(image_client, prompt, path, style):
+    """Generate one image per scene using OpenAI Images."""
+    result = image_client.images.generate(
+        model=OPENAI_IMAGE_MODEL,
+        prompt=(
+            f"{prompt}. Visual style: {style}. "
+            "Original cinematic animated film still, high-quality composition, "
+            "expressive characters, consistent character design, no text, "
+            "no subtitles, no logo, no watermark."
+        ),
+        size="1536x1024",
+    )
+
+    image_data = result.data[0]
+    if getattr(image_data, "b64_json", None):
+        Path(path).write_bytes(base64.b64decode(image_data.b64_json))
+    elif getattr(image_data, "url", None):
+        # OpenAI image responses are normally base64 for this workflow.
+        # Fail clearly rather than silently producing a blank frame.
+        raise RuntimeError("Image provider returned a URL instead of image data.")
+    else:
+        raise RuntimeError("Image provider returned no image data.")
+
+
+# -------------------------- Audio and video ---------------------------
+
+def make_narration(text_value, audio_path, language):
+    language_code = LANGUAGE_CODES.get(language, "en")
+    try:
+        gTTS(text=text_value, lang=language_code).save(str(audio_path))
+    except Exception as exc:
+        raise RuntimeError(
+            f"Text-to-speech failed for {language}. Check Railway network access "
+            f"or choose English narration. Details: {exc}"
+        )
+
+
+def make_video(project_dir, script, use_ai_images, image_client, language, style, progress=None):
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        raise RuntimeError("FFmpeg is not installed in this Railway container.")
+
+    clip_files = []
+    scenes = script["scenes"]
+
+    for index, scene in enumerate(scenes, start=1):
+        image_path = project_dir / f"scene_{index:02d}.png"
+        audio_path = project_dir / f"scene_{index:02d}.mp3"
+        clip_path = project_dir / f"clip_{index:02d}.mp4"
+
+        if progress:
+            progress.write(f"Preparing artwork for scene {index}/{len(scenes)}...")
+
+        if use_ai_images:
+            if image_client is None:
+                raise RuntimeError("OPENAI_API_KEY is required for AI scene images.")
+            generate_scene_image(
+                image_client,
+                scene["visual_prompt"],
+                image_path,
+                style,
+            )
+        else:
+            create_placeholder(
+                image_path,
+                script["title"],
+                index,
+                scene["visual_prompt"],
+            )
+
+        if progress:
+            progress.write(f"Creating narration for scene {index}/{len(scenes)}...")
+
+        narration = scene.get("narration") or script.get("narration") or script["title"]
+        make_narration(narration, audio_path, language)
+
+        # Subtle zoom/pan gives still artwork a simple motion effect.
+        # This is illustrated-video movement, not full AI character animation.
+        video_filter = (
+            "scale=1400:788,"
+            "zoompan=z='min(zoom+0.0008,1.08)':d=125:"
+            "x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':"
+            "s=1280x720:fps=25,"
+            "setsar=1,format=yuv420p"
+        )
+
+        command = [
+            ffmpeg, "-y",
+            "-loop", "1", "-i", str(image_path),
+            "-i", str(audio_path),
+            "-vf", video_filter,
+            "-c:v", "libx264",
+            "-preset", "veryfast",
+            "-tune", "stillimage",
+            "-c:a", "aac",
+            "-b:a", "192k",
+            "-pix_fmt", "yuv420p",
+            "-shortest",
+            str(clip_path),
+        ]
+        completed = subprocess.run(command, capture_output=True, text=True)
+        if completed.returncode != 0:
+            raise RuntimeError(f"FFmpeg scene rendering failed: {completed.stderr[-1500:]}")
+
+        clip_files.append(clip_path)
+
+    if progress:
+        progress.write("Combining scenes into the final MP4...")
+
+    concat_file = project_dir / "concat.txt"
+    concat_file.write_text(
+        "".join(f"file '{clip.resolve().as_posix()}'\n" for clip in clip_files),
+        encoding="utf-8",
+    )
+
+    output_path = project_dir / "final_story.mp4"
+    completed = subprocess.run(
+        [
+            ffmpeg, "-y",
+            "-f", "concat",
+            "-safe", "0",
+            "-i", str(concat_file),
+            "-c", "copy",
+            "-movflags", "+faststart",
+            str(output_path),
+        ],
+        capture_output=True,
+        text=True,
+    )
+    if completed.returncode != 0:
+        raise RuntimeError(f"FFmpeg final assembly failed: {completed.stderr[-1500:]}")
+
+    return output_path
+
+
+# ------------------------------- UI -----------------------------------
+
 st.title("🎬 CineAI Story Studio")
-st.caption("Turn a story idea into a narrated illustrated video. This MVP creates scene artwork, narration and an MP4 slideshow-style animation.")
-db_ok, db_msg = init_db()
+st.caption(
+    "Create an original narrated illustrated story. Groq writes the screenplay; "
+    "image generation creates scene artwork; Python and FFmpeg assemble the MP4."
+)
+
+db_ok, db_message = init_db()
 if db_ok:
-    st.success(db_msg)
+    st.success(db_message)
 else:
-    st.info(db_msg)
+    st.warning(db_message)
+
+if GROQ_API_KEY:
+    st.success(f"Groq screenplay engine configured ({GROQ_MODEL}).")
+else:
+    st.error("GROQ_API_KEY is missing. Add it in Railway Variables to generate stories.")
+
+if OPENAI_API_KEY:
+    st.info("AI image generation is available.")
+else:
+    st.info(
+        "OPENAI_API_KEY is not configured. Groq can still write the story, "
+        "but scene images will use demo placeholder artwork unless you add an image provider."
+    )
 
 with st.sidebar:
     st.header("Create your story")
-    prompt = st.text_area("Story idea", "A curious young fox discovers a glowing tree that helps a lost bird find its way home.", height=130)
-    language = st.selectbox("Narration language", ["English", "Urdu", "Spanish", "French", "Arabic"])
-    style = st.selectbox("Visual style", ["Original 3D animated film", "2D cartoon", "Anime-inspired original style", "Watercolour storybook"])
-    duration = st.select_slider("Target duration", options=[30, 45, 60, 90, 120, 180], value=60)
-    use_ai_images = st.checkbox("Generate AI scene images (requires OpenAI API key)", value=bool(OPENAI_API_KEY))
-    create = st.button("✨ Generate animated story", type="primary", use_container_width=True)
+    story_prompt = st.text_area(
+        "Story idea",
+        "A curious young fox discovers a glowing tree that helps a lost bird find its way home.",
+        height=140,
+    )
+    narration_language = st.selectbox(
+        "Narration language",
+        ["English", "Urdu", "Spanish", "French", "Arabic"],
+    )
+    visual_style = st.selectbox(
+        "Visual style",
+        [
+            "Original 3D animated film",
+            "2D cartoon",
+            "Anime-inspired original style",
+            "Watercolour storybook",
+        ],
+    )
+    target_duration = st.select_slider(
+        "Target duration (seconds)",
+        options=[30, 45, 60, 90, 120, 180],
+        value=60,
+    )
+    generate_images = st.checkbox(
+        "Generate AI scene images (requires OPENAI_API_KEY)",
+        value=bool(OPENAI_API_KEY),
+        disabled=not bool(OPENAI_API_KEY),
+    )
+    generate_button = st.button(
+        "✨ Generate animated story",
+        type="primary",
+        use_container_width=True,
+        disabled=not bool(GROQ_API_KEY),
+    )
 
-if "language" not in st.session_state:
-    st.session_state.language = language
-st.session_state.language = language
+if generate_button:
+    if len(story_prompt.strip()) < 10:
+        st.error("Please enter a story idea with at least 10 characters.")
+        st.stop()
 
-if create:
-    if len(prompt.strip()) < 10:
-        st.error("Please enter a more detailed story idea.")
+    if generate_images and not OPENAI_API_KEY:
+        st.error("Add OPENAI_API_KEY or turn off AI image generation.")
         st.stop()
-    if use_ai_images and not OPENAI_API_KEY:
-        st.error("Add OPENAI_API_KEY in Railway Variables to generate AI images.")
-        st.stop()
-    client = OpenAI(api_key=OPENAI_API_KEY) if OPENAI_API_KEY else None
+
+    groq_client = Groq(api_key=GROQ_API_KEY)
+    image_client = OpenAI(api_key=OPENAI_API_KEY) if generate_images else None
+
     project_id = str(uuid.uuid4())
-    project_dir = DATA_DIR / project_id
-    project_dir.mkdir(parents=True, exist_ok=True)
+    project_directory = DATA_DIR / project_id
+    project_directory.mkdir(parents=True, exist_ok=True)
+
     try:
         with st.status("Producing your story...", expanded=True) as status:
-            if client:
-                st.write("Writing screenplay and scene plan...")
-                script = make_script(prompt, language, style, duration, client)
-            else:
-                script = {
-                    "title": "The Little Light",
-                    "logline": prompt,
-                    "narration": prompt,
-                    "scenes": [
-                        {"scene_number":1,"duration_seconds":15,"visual_prompt":"A magical forest at sunrise, friendly small animal hero","narration":prompt},
-                        {"scene_number":2,"duration_seconds":15,"visual_prompt":"The hero discovers a glowing object in the forest","narration":"A surprising discovery changes the journey."},
-                        {"scene_number":3,"duration_seconds":15,"visual_prompt":"A heartwarming happy ending in a colourful forest","narration":"With courage and kindness, everything finds its place."}
-                    ]
-                }
-            st.write(f"Script ready: {script.get('title','Untitled')}")
-            st.write("Creating scene artwork and narration, then rendering MP4...")
-            video_path = make_video(project_dir, script, use_ai_images, client)
-            save_project(project_id, script.get("title","Untitled"), prompt, language, style, duration, script, video_path)
+            st.write("Groq is writing the screenplay and scene plan...")
+            screenplay = make_script(
+                story_prompt,
+                narration_language,
+                visual_style,
+                target_duration,
+                groq_client,
+            )
+
+            st.subheader(screenplay["title"])
+            st.write(screenplay["logline"])
+            st.write(f"Screenplay created with {len(screenplay['scenes'])} scenes.")
+
+            st.write("Producing scene artwork, narration and MP4...")
+            video_file = make_video(
+                project_directory,
+                screenplay,
+                generate_images,
+                image_client,
+                narration_language,
+                visual_style,
+                progress=st,
+            )
+
+            try:
+                save_project(
+                    project_id,
+                    screenplay["title"],
+                    story_prompt,
+                    narration_language,
+                    visual_style,
+                    target_duration,
+                    screenplay,
+                    video_file,
+                )
+            except Exception as db_exc:
+                st.warning(f"Video was created, but the project record could not be saved: {db_exc}")
+
             status.update(label="Story production complete", state="complete")
-        st.session_state["last_video"] = str(video_path)
-        st.session_state["last_script"] = script
-        st.session_state["last_dir"] = str(project_dir)
-        st.success("Your animated story is ready.")
-    except Exception as e:
-        st.error(f"Production failed: {e}")
-        st.info("Check Railway logs and confirm the required API key and FFmpeg runtime are configured.")
+
+        st.session_state["last_video"] = str(video_file)
+        st.session_state["last_script"] = screenplay
+        st.success("Your story video is ready.")
+
+    except Exception as exc:
+        st.error(f"Production failed: {exc}")
+        st.info(
+            "Check Railway deployment logs. Confirm GROQ_API_KEY is valid. "
+            "If AI images are enabled, also check OPENAI_API_KEY, image-model access and billing."
+        )
 
 if "last_script" in st.session_state:
-    script = st.session_state["last_script"]
-    st.subheader(script.get("title", "Your Story"))
-    st.write(script.get("logline", ""))
-    video_path = Path(st.session_state["last_video"])
-    if video_path.exists():
-        st.video(str(video_path))
-        st.download_button("⬇️ Download MP4", video_path.read_bytes(), file_name="cineai_animated_story.mp4", mime="video/mp4")
-    with st.expander("View generated screenplay and scenes"):
-        st.json(script)
+    screenplay = st.session_state["last_script"]
+    st.divider()
+    st.header(screenplay.get("title", "Your Story"))
+    st.write(screenplay.get("logline", ""))
+
+    video_file = Path(st.session_state.get("last_video", ""))
+    if video_file.exists():
+        st.video(str(video_file))
+        st.download_button(
+            "⬇️ Download MP4",
+            data=video_file.read_bytes(),
+            file_name="cineai_animated_story.mp4",
+            mime="video/mp4",
+        )
+
+    with st.expander("View generated screenplay and scene prompts"):
+        st.json(screenplay)
 
 st.divider()
-st.caption("MVP limitations: scene images are assembled with camera-style still-image motion, not full character animation. Real AI video clips, persistent cloud media storage, authentication, payments and multi-user production queues are planned next.")
+st.caption(
+    "Current MVP output: narrated illustrated scenes with subtle camera movement. "
+    "It is not yet full AI character animation. Durable customer media storage, "
+    "authentication, payments, background queues and AI video-provider integration "
+    "are future production milestones."
+)
