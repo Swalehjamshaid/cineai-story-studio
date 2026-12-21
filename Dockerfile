@@ -8,48 +8,22 @@ ENV BLENDER_OUTPUT_DIR=/app/renders
 
 WORKDIR /app
 
-# System packages: Blender, FFmpeg, eSpeak NG + voice data,
-# fonts for Latin / Arabic-Urdu / Devanagari / Bengali,
-# and shared libs required by Blender in headless containers.
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    blender \
-    ffmpeg \
-    espeak-ng \
-    espeak-ng-data \
-    fonts-dejavu-core \
-    fonts-noto-core \
-    fonts-noto-extra \
-    fonts-noto-naskh-arabic \
-    fonts-noto-devanagari \
-    fonts-noto-bengali \
-    fonts-noto-cjk \
-    libglib2.0-0 \
-    libgomp1 \
-    libgl1 \
-    libegl1 \
-    libxrender1 \
-    libxkbcommon0 \
-    libsm6 \
-    libice6 \
-    ca-certificates \
-    && rm -rf /var/lib/apt/lists/*
+# Install Blender, FFmpeg, multilingual speech and fonts
+RUN apt-get update && apt-get install -y --no-install-recommends blender ffmpeg espeak-ng espeak-ng-data fonts-dejavu-core fonts-noto-core fonts-noto-extra fonts-noto-cjk libglib2.0-0 libgomp1 libgl1 libegl1 libxrender1 libxkbcommon0 libsm6 libice6 ca-certificates && rm -rf /var/lib/apt/lists/*
 
-# Verify required tools
+# Verify required software
 RUN blender --version && ffmpeg -version && espeak-ng --version
 
-# Python dependencies
+# Install Python dependencies
 COPY requirements.txt .
-RUN python -m pip install --upgrade pip \
-    && pip install -r requirements.txt \
-    && pip install --no-cache-dir arabic-reshaper python-bidi
 
-# Copy application
+RUN python -m pip install --upgrade pip && pip install -r requirements.txt
+
+# Copy CineAI application
 COPY . .
 
-# Application user and writable directories
-RUN useradd --create-home --uid 10001 cineai \
-    && mkdir -p /app/exports /app/assets /app/renders /app/temp \
-    && chown -R cineai:cineai /app
+# Create application user and writable directories
+RUN useradd --create-home --uid 10001 cineai && mkdir -p /app/exports /app/assets /app/renders /app/temp && chown -R cineai:cineai /app
 
 USER cineai
 
