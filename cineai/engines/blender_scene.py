@@ -13,6 +13,13 @@ import sys
 from pathlib import Path
 from mathutils import Vector
 
+# The action plan is created by blender_renderer.py and passed in story.json.
+# Keep the scene script self-contained if an optional animation import fails.
+try:
+    from cineai.engines.animation_library import apply_action
+except Exception:
+    apply_action = None
+
 # ---------------------------- CLI / configuration ----------------------------
 
 def args_after_separator():
@@ -127,16 +134,24 @@ def add_parented_cube(name, parent, local_location, dimensions, material, bevel=
 
 
 def animate_visibility(obj, start, end, total_frames):
-    # Use render visibility only; viewport visibility is not needed in background mode.
-    obj.hide_render = True
-    obj.keyframe_insert(data_path="hide_render", frame=1)
-    obj.hide_render = False
-    obj.keyframe_insert(data_path="hide_render", frame=start)
-    obj.hide_render = False
-    obj.keyframe_insert(data_path="hide_render", frame=end)
-    if end < total_frames:
-        obj.hide_render = True
-        obj.keyframe_insert(data_path="hide_render", frame=end + 1)
+    # Keyframe every child: hide_render on an Empty does not reliably hide its rig.
+    stack = [obj]
+    seen = set()
+    while stack:
+        current = stack.pop()
+        if current.name in seen:
+            continue
+        seen.add(current.name)
+        stack.extend(list(current.children))
+        current.hide_render = True
+        current.keyframe_insert(data_path="hide_render", frame=1)
+        current.hide_render = False
+        current.keyframe_insert(data_path="hide_render", frame=start)
+        current.hide_render = False
+        current.keyframe_insert(data_path="hide_render", frame=end)
+        if end < total_frames:
+            current.hide_render = True
+            current.keyframe_insert(data_path="hide_render", frame=end + 1)
 
 
 def linearize_animation(obj):
@@ -303,6 +318,23 @@ def make_character(index, start, end, x_position, skin, hair, shirt, trousers, s
         root.keyframe_insert(data_path="location", frame=frame)
 
     return [root]
+
+
+def add_toy_car(index, x=-0.15, y=-0.45, z=0.32):
+    """Create a clearly readable small wooden toy car prop."""
+    wood = make_material(f"ToyCarWood_{index}", (0.48, 0.20, 0.065), roughness=0.48)
+    dark = make_material(f"ToyCarWheels_{index}", (0.025, 0.03, 0.045))
+    trim = make_material(f"ToyCarTrim_{index}", (0.95, 0.62, 0.12), emission=0.08)
+    body = add_cube(f"ToyCarBody_{index}", (x, y, z), (1.05, 0.48, 0.32), wood, 0.09)
+    cabin = add_cube(f"ToyCarCabin_{index}", (x - 0.08, y, z + 0.25), (0.48, 0.40, 0.25), trim, 0.07)
+    wheels = []
+    for wx in (-0.34, 0.34):
+        for wy in (-0.25, 0.25):
+            wheel = add_cylinder(f"ToyCarWheel_{index}_{wx}_{wy}",
+                                 (x + wx, y + wy, z - 0.16), 0.115, 0.07, dark, 12)
+            wheel.rotation_euler[0] = math.radians(90)
+            wheels.append(wheel)
+    return [body, cabin, *wheels]
 
 
 # ------------------------------ Environment ----------------------------------
@@ -530,11 +562,62 @@ def main():
         accent = make_material(f"AccentMat_{index}", (0.95, 0.68, 0.20))
 
         add_environment(index, start, end, total_frames, item, palettes[index % len(palettes)])
-        hero = make_character(
-            index, start, end, 0, skin, hair, shirt, trousers, shoes, accent
+        # Read the renderer's structured action plan. Each planned character gets
+        # a separate actor root, so the scene can stage more than one participant.
+        plan_root = story.get("action_plan") or {}
+        plan_scenes = plan_root.get("scenes", []) if isinstance(plan_root, dict) else []
+        plan = plan_scenes[index] if index < len(plan_scenes) and isinstance(plan_scenes[index], dict) else {}
+        planned_characters = plan.get("characters") or []
+        if not planned_characters:
+            planned_characters = [{"character": "hero", "action": "idle", "emotion": "neutral"}]
+        # Limit actors to three for Railway CPU rendering.
+        planned_characters = planned_characters[:3]
+        actor_roots = []
+        actor_x = [-2.0, 0.0, 2.0]
+        actor_palette = [
+            (skin, hair, shirt, trousers, shoes, accent),
+            (make_material(f"SkinAlt_{index}", (0.62, 0.36, 0.23)),
+             make_material(f"HairAlt_{index}", (0.12, 0.055, 0.025)),
+             make_material(f"ClothesAlt_{index}", (0.62, 0.18, 0.20)),
+             trousers, shoes, accent),
+            (make_material(f"SkinAlt2_{index}", (0.82, 0.58, 0.39)),
+             make_material(f"HairAlt2_{index}", (0.20, 0.12, 0.06)),
+             make_material(f"ClothesAlt2_{index}", (0.12, 0.32, 0.62)),
+             trousers, shoes, accent),
+        ]
+        for actor_i, character_plan in enumerate(planned_characters):
+            mats = actor_palette[actor_i]
+            actor = make_character(
+                f"{index}_{actor_i}", start, end, actor_x[actor_i],
+                mats[0], mats[1], mats[2], mats[3], mats[4], mats[5]
+            )[0]
+            actor_roots.append(actor)
+            animate_visibility(actor, start, end, total_frames)
+            action_name = safe_text(character_plan.get("action"), "idle").lower()
+            if apply_action and action_name in {"walk", "run", "jump", "talk", "react"}:
+                try:
+                    apply_action(actor, action_name, start, end,
+                                 distance=1.25 if action_name == "run" else 0.65)
+                except Exception as exc:
+                    print(f"CINEAI_ACTION_WARNING actor={actor_i} action={action_name}: {exc}", flush=True)
+
+        # Add a story prop when the planner detects a lift action.
+        prop_plan = plan.get("prop_action") or {}
+        if isinstance(prop_plan, dict) and prop_plan.get("action") == "lift":
+            car_parts = add_toy_car(index, x=-0.15, y=-0.55, z=0.42)
+            for part in car_parts:
+                animate_visibility(part, start, end, total_frames)
+            if apply_action and actor_roots:
+                try:
+                    apply_action(actor_roots[0], "lift", start, end, target=car_parts[0])
+                except Exception as exc:
+                    print(f"CINEAI_PROP_WARNING scene={index}: {exc}", flush=True)
+
+        print(
+            f"CINEAI_SCENE_PLAN index={index + 1} camera={plan.get('camera', 'medium')} "
+            f"actors={len(actor_roots)} prop={bool(prop_plan)}",
+            flush=True,
         )
-        for obj in hero:
-            animate_visibility(obj, start, end, total_frames)
 
         # Scene heading is a 3D title placed above the environment.
         title_text = safe_text(item.get("title"), f"Scene {index + 1}")[:54]
