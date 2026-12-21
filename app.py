@@ -1,7 +1,8 @@
 from __future__ import annotations
-import json
+
 import tempfile
 from pathlib import Path
+
 import streamlit as st
 
 from cineai.config import settings
@@ -9,7 +10,13 @@ from cineai.database import init_db, save_job
 from cineai.story import generate_story, validate_story
 from cineai.engines.renderer import render_movie
 
-st.set_page_config(page_title="CineAI — Story Studio", page_icon="🎬", layout="wide", initial_sidebar_state="expanded")
+
+st.set_page_config(
+    page_title="CineAI — Story Studio",
+    page_icon="🎬",
+    layout="wide",
+    initial_sidebar_state="expanded",
+)
 
 st.markdown("""
 <style>
@@ -44,9 +51,10 @@ footer {visibility:hidden;}
 <div class="hero">
  <div class="eyebrow">AI-assisted film production • CPU edition</div>
  <h1>Make stories move.</h1>
- <p>Turn an idea into a screenplay, storyboard and illustrated motion-comic film — all inside your CineAI workspace.</p>
+ <p>Turn an idea into a screenplay, storyboard and illustrated or 3D animated film — all inside your CineAI workspace.</p>
 </div>
 """, unsafe_allow_html=True)
+
 
 # Database initialization is non-destructive: creates only CineAI's own table.
 db_ready = False
@@ -57,49 +65,130 @@ try:
 except Exception as exc:
     db_error = str(exc)
 
+
 with st.sidebar:
     st.markdown("## 🎬 CineAI")
     st.caption("STORY STUDIO")
     st.divider()
+
     st.markdown("**Production setup**")
     scene_count = st.slider("Scenes", 2, min(8, settings.max_scenes), 4)
     scene_seconds = st.slider("Duration per scene", 3, 8, 5)
+
+    production_engine = st.selectbox(
+        "Production engine",
+        ["Illustrated Movie", "Blender 3D Movie"],
+        help="Illustrated Movie uses your existing renderer. Blender 3D Movie uses the new headless Blender engine.",
+    )
+
     visual_style = st.selectbox("Visual direction", [
         "Cinematic storybook", "Motion comic", "Anime-inspired original artwork",
         "Fantasy adventure", "Noir graphic novel", "Children's illustration",
         "Educational explainer"
     ])
-    language = st.selectbox("Narration language", ["English", "Urdu", "Arabic", "French", "Spanish"])
-    language_code = {"English":"en", "Urdu":"ur", "Arabic":"ar", "French":"fr", "Spanish":"es"}[language]
+
+    language = st.selectbox(
+        "Narration language",
+        ["English", "Urdu", "Arabic", "French", "Spanish"],
+    )
+    language_code = {
+        "English": "en",
+        "Urdu": "ur",
+        "Arabic": "ar",
+        "French": "fr",
+        "Spanish": "es",
+    }[language]
+
+    if production_engine == "Blender 3D Movie":
+        st.divider()
+        st.markdown("**Blender render settings**")
+        blender_resolution = st.selectbox(
+            "Resolution",
+            ["640 × 360", "1280 × 720"],
+            index=0,
+            help="Start with 640 × 360 on CPU to keep Railway render times manageable.",
+        )
+        blender_fps = st.selectbox("Frames per second", [12, 24], index=0)
+        st.caption("Blender renders on the Railway application container CPU.")
+    else:
+        blender_resolution = "640 × 360"
+        blender_fps = 12
+
     st.divider()
     st.markdown("**Your production engine**")
-    st.markdown('<div class="muted">✦ Groq screenplay assistance<br>✦ Pillow scene artwork<br>✦ FFmpeg MP4 rendering<br>✦ Local narration when supported<br>✦ Railway PostgreSQL records</div>', unsafe_allow_html=True)
+    st.markdown(
+        '<div class="muted">✦ Groq screenplay assistance<br>'
+        '✦ Existing illustrated renderer<br>'
+        '✦ Blender 3D rendering (when installed)<br>'
+        '✦ FFmpeg video processing<br>'
+        '✦ Railway PostgreSQL records</div>',
+        unsafe_allow_html=True,
+    )
     st.divider()
-    st.caption("CPU-friendly • No paid video API")
+    st.caption("CPU-friendly • Open-source production tools")
+
     if db_ready:
         st.success("Database connected")
     else:
-        st.warning("Database unavailable. Check the Railway DATABASE_URL and PostgreSQL service status.")
+        st.warning(
+            "Database unavailable. Check the Railway DATABASE_URL and PostgreSQL service status."
+        )
+        if db_error:
+            st.caption(db_error[:500])
 
-main_col, info_col = st.columns([1.35,.65], gap="large")
+
+main_col, info_col = st.columns([1.35, .65], gap="large")
+
 with main_col:
-    st.markdown('<div class="section-kicker">01 / Your creative brief</div>', unsafe_allow_html=True)
+    st.markdown(
+        '<div class="section-kicker">01 / Your creative brief</div>',
+        unsafe_allow_html=True,
+    )
     st.subheader("What are we making today?")
-    idea = st.text_area("Story concept", height=150, label_visibility="collapsed",
-        placeholder="A young cartographer discovers a hidden city beneath the desert. The city is powered by forgotten memories...")
-    c1,c2 = st.columns(2)
-    with c1: audience = st.selectbox("Audience", ["General audience","Children","Young adults","Educational"])
-    with c2: tone = st.selectbox("Story tone", ["Adventurous","Emotional","Inspirational","Mysterious","Funny","Educational"])
-    generate = st.button("✦  Develop screenplay", type="primary", use_container_width=True)
+    idea = st.text_area(
+        "Story concept",
+        height=150,
+        label_visibility="collapsed",
+        placeholder=(
+            "A young cartographer discovers a hidden city beneath the desert. "
+            "The city is powered by forgotten memories..."
+        ),
+    )
+
+    c1, c2 = st.columns(2)
+    with c1:
+        audience = st.selectbox(
+            "Audience",
+            ["General audience", "Children", "Young adults", "Educational"],
+        )
+    with c2:
+        tone = st.selectbox(
+            "Story tone",
+            ["Adventurous", "Emotional", "Inspirational", "Mysterious", "Funny", "Educational"],
+        )
+
+    generate = st.button(
+        "✦  Develop screenplay",
+        type="primary",
+        use_container_width=True,
+    )
+
 with info_col:
-    st.markdown('<div class="section-kicker">02 / Studio capabilities</div>', unsafe_allow_html=True)
+    st.markdown(
+        '<div class="section-kicker">02 / Studio capabilities</div>',
+        unsafe_allow_html=True,
+    )
     st.markdown("""
     <div class="panel">
-      <div class="metric">01</div><b>Story development</b><div class="muted">Logline, characters, scene arcs and narration.</div><hr>
-      <div class="metric">02</div><b>Visual direction</b><div class="muted">Scene artwork, atmosphere and camera motion.</div><hr>
-      <div class="metric">03</div><b>Film export</b><div class="muted">MP4 encoding and download from your session.</div>
+      <div class="metric">01</div><b>Story development</b>
+      <div class="muted">Logline, characters, scene arcs and narration.</div><hr>
+      <div class="metric">02</div><b>Visual production</b>
+      <div class="muted">Illustrated artwork or Blender 3D scenes.</div><hr>
+      <div class="metric">03</div><b>Film export</b>
+      <div class="muted">MP4 encoding and download from your session.</div>
     </div>
     """, unsafe_allow_html=True)
+
 
 if generate:
     if len(idea.strip()) < 20:
@@ -107,74 +196,198 @@ if generate:
     else:
         try:
             with st.spinner("Building your screenplay and scene plan..."):
-                story = generate_story(idea.strip(), scene_count, visual_style, audience, tone)
+                story = generate_story(
+                    idea.strip(),
+                    scene_count,
+                    visual_style,
+                    audience,
+                    tone,
+                )
                 validate_story(story, scene_count)
+
             st.session_state["cineai_story"] = story
-            st.session_state["cineai_settings"] = {"scene_seconds":scene_seconds,"style":visual_style,"language":language_code}
+            st.session_state["cineai_settings"] = {
+                "scene_seconds": scene_seconds,
+                "style": visual_style,
+                "language": language_code,
+                "production_engine": production_engine,
+                "blender_resolution": blender_resolution,
+                "blender_fps": blender_fps,
+            }
             st.session_state.pop("cineai_video", None)
             st.success("Your screenplay is ready for review.")
         except Exception as exc:
             st.error(f"Screenplay generation failed: {exc}")
 
+
 story = st.session_state.get("cineai_story")
+
 if story:
     st.divider()
-    st.markdown('<div class="section-kicker">03 / Screenplay & storyboard</div>', unsafe_allow_html=True)
-    st.title(story.get("title","Untitled CineAI Film"))
-    st.write(story.get("logline",""))
+    st.markdown(
+        '<div class="section-kicker">03 / Screenplay & storyboard</div>',
+        unsafe_allow_html=True,
+    )
+    st.title(story.get("title", "Untitled CineAI Film"))
+    st.write(story.get("logline", ""))
+
     characters = story.get("characters", [])
     if characters:
         st.markdown("**Character bible**")
-        cols = st.columns(min(3,len(characters)))
-        for i,ch in enumerate(characters):
-            with cols[i%len(cols)]:
-                st.markdown(f'<div class="panel"><b>{ch.get("name","Character")}</b><div class="muted">{ch.get("description","")}</div></div>',unsafe_allow_html=True)
+        cols = st.columns(min(3, len(characters)))
+        for i, ch in enumerate(characters):
+            with cols[i % len(cols)]:
+                st.markdown(
+                    f'<div class="panel"><b>{ch.get("name", "Character")}</b>'
+                    f'<div class="muted">{ch.get("description", "")}</div></div>',
+                    unsafe_allow_html=True,
+                )
+
     st.markdown("**Scene sequence**")
     for idx, scene in enumerate(story["scenes"], start=1):
-        with st.expander(f"{idx:02d}  ·  {scene['title']}", expanded=(idx==1)):
+        with st.expander(
+            f"{idx:02d}  ·  {scene['title']}",
+            expanded=(idx == 1),
+        ):
             st.write(scene["description"])
             st.caption("VISUAL DIRECTION")
             st.write(scene["visual_prompt"])
             st.caption("NARRATION")
             st.write(scene["narration"])
-    st.markdown('<div class="section-kicker">04 / Production</div>', unsafe_allow_html=True)
-    st.info("Review the scenes above before rendering. Rendering runs on the existing application service and can temporarily use substantial CPU.")
+
+    st.markdown(
+        '<div class="section-kicker">04 / Production</div>',
+        unsafe_allow_html=True,
+    )
+
+    cfg = st.session_state.get("cineai_settings", {})
+    selected_engine = cfg.get("production_engine", "Illustrated Movie")
+
+    if selected_engine == "Blender 3D Movie":
+        st.info(
+            "Blender 3D rendering is selected. The Blender engine module must be added "
+            "at cineai/engines/blender_renderer.py before this option can render."
+        )
+    else:
+        st.info(
+            "Review the scenes above before rendering. The existing illustrated renderer "
+            "will create the MP4."
+        )
+
     with st.form("cineai_render_confirmation"):
-        approved = st.checkbox("I have reviewed this screenplay and want to render the MP4.")
-        render_clicked = st.form_submit_button("🎥  Render my film", type="primary", use_container_width=True)
+        approved = st.checkbox(
+            "I have reviewed this screenplay and want to render the MP4."
+        )
+        render_clicked = st.form_submit_button(
+            "🎥  Render my film",
+            type="primary",
+            use_container_width=True,
+        )
+
     if render_clicked:
         if not approved:
             st.error("Please confirm your screenplay review.")
         else:
-            cfg=st.session_state.get("cineai_settings",{})
             try:
-                with st.spinner("Rendering scenes and encoding MP4. Please keep this page open..."):
+                with st.spinner(
+                    "Rendering your film. Please keep this page open..."
+                ):
                     with tempfile.TemporaryDirectory(prefix="cineai-") as tmp:
-                        output=Path(tmp)/"cineai_movie.mp4"
-                        render_movie(story,output,int(cfg.get("scene_seconds",5)),cfg.get("style","Cinematic storybook"),cfg.get("language","en"))
-                        video=output.read_bytes()
-                job_id=None
+                        output = Path(tmp) / "cineai_movie.mp4"
+
+                        if selected_engine == "Blender 3D Movie":
+                            try:
+                                from cineai.engines.blender_renderer import render_3d_movie
+                            except ImportError as exc:
+                                raise RuntimeError(
+                                    "Blender integration files are not installed yet. "
+                                    "Add cineai/engines/blender_renderer.py and "
+                                    "cineai/engines/blender_scene.py, then redeploy."
+                                ) from exc
+
+                            width, height = (
+                                (1280, 720)
+                                if cfg.get("blender_resolution") == "1280 × 720"
+                                else (640, 360)
+                            )
+
+                            render_3d_movie(
+                                story=story,
+                                output_path=output,
+                                scene_seconds=int(cfg.get("scene_seconds", 5)),
+                                fps=int(cfg.get("blender_fps", 12)),
+                                width=width,
+                                height=height,
+                            )
+                        else:
+                            render_movie(
+                                story,
+                                output,
+                                int(cfg.get("scene_seconds", 5)),
+                                cfg.get("style", "Cinematic storybook"),
+                                cfg.get("language", "en"),
+                            )
+
+                        if not output.exists() or output.stat().st_size == 0:
+                            raise RuntimeError("The renderer did not create a valid MP4 file.")
+
+                        video = output.read_bytes()
+
+                job_id = None
                 if db_ready:
-                    job_id=save_job(story["title"],"completed",len(video),None)
-                st.session_state["cineai_video"]=video
-                st.session_state["cineai_job_id"]=job_id
+                    job_id = save_job(
+                        story["title"],
+                        "completed",
+                        len(video),
+                        None,
+                    )
+
+                st.session_state["cineai_video"] = video
+                st.session_state["cineai_job_id"] = job_id
+                st.session_state["cineai_video_engine"] = selected_engine
                 st.success("Your film has been rendered.")
+
             except Exception as exc:
                 if db_ready:
-                    try: save_job(story["title"],"failed",0,str(exc)[:1500])
-                    except Exception: pass
+                    try:
+                        save_job(
+                            story["title"],
+                            "failed",
+                            0,
+                            str(exc)[:1500],
+                        )
+                    except Exception:
+                        pass
                 st.error(f"Movie rendering failed: {exc}")
 
-video=st.session_state.get("cineai_video")
+
+video = st.session_state.get("cineai_video")
+
 if video:
     st.divider()
-    st.markdown('<div class="section-kicker">05 / Finished production</div>',unsafe_allow_html=True)
+    st.markdown(
+        '<div class="section-kicker">05 / Finished production</div>',
+        unsafe_allow_html=True,
+    )
     st.subheader("Your film is ready")
+    st.caption(
+        f"Production engine: {st.session_state.get('cineai_video_engine', 'Illustrated Movie')}"
+    )
     st.video(video)
-    st.download_button("⬇  Download MP4",video,file_name="cineai_movie.mp4",mime="video/mp4",type="primary")
-    st.caption(f"{len(video)/1024/1024:.1f} MB · MP4 · 720p")
+    st.download_button(
+        "⬇  Download MP4",
+        video,
+        file_name="cineai_movie.mp4",
+        mime="video/mp4",
+        type="primary",
+    )
+    st.caption(f"{len(video) / 1024 / 1024:.1f} MB · MP4")
     if st.session_state.get("cineai_job_id"):
-        st.caption(f"Production reference: {st.session_state['cineai_job_id']}")
+        st.caption(
+            f"Production reference: {st.session_state['cineai_job_id']}"
+        )
 
 st.divider()
-st.caption("CineAI Story Studio · CPU production edition · Built with open-source components")
+st.caption(
+    "CineAI Story Studio · Illustrated and Blender 3D production · Open-source components"
+)
