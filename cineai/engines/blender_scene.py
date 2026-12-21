@@ -37,13 +37,13 @@ def add_cube(name, location, scale, mat, bevel=0.0):
     if bevel:
         mod = obj.modifiers.new("Soft edges", "BEVEL")
         mod.width = bevel
-        mod.segments = 2
+        mod.segments = 1
     return obj
 
 
 def add_sphere(name, location, scale, mat):
     bpy.ops.mesh.primitive_uv_sphere_add(
-        segments=16, ring_count=8, radius=1, location=location
+        segments=12, ring_count=6, radius=1, location=location
     )
     obj = bpy.context.object
     obj.name = name
@@ -152,7 +152,7 @@ def main():
         )
     scene.render.resolution_x = width
     scene.render.resolution_y = height
-    scene.render.resolution_percentage = 100
+    scene.render.resolution_percentage = 85
     scene.render.fps = fps
     scene.frame_start = 1
     frames_per_scene = max(1, scene_seconds * fps)
@@ -165,11 +165,21 @@ def main():
     scene.render.ffmpeg.format = "MPEG4"
     scene.render.ffmpeg.codec = "H264"
     scene.render.ffmpeg.constant_rate_factor = "MEDIUM"
-    scene.render.ffmpeg.ffmpeg_preset = "GOOD"
+    scene.render.ffmpeg.ffmpeg_preset = "REALTIME"
 
-    # Use CPU rendering; do not require a GPU in Railway.
-    scene.render.threads_mode = "AUTO"
-    scene.render.resolution_percentage = 100
+    # CPU-friendly settings for small Railway containers.
+    try:
+        scene.eevee.taa_render_samples = 8
+    except Exception:
+        pass
+    try:
+        scene.eevee.use_gtao = False
+        scene.eevee.use_soft_shadows = False
+    except Exception:
+        pass
+    scene.render.threads_mode = "FIXED"
+    scene.render.threads = 2
+    scene.render.resolution_percentage = 85
 
     world = bpy.data.worlds.new("CineAI World") if not scene.world else scene.world
     scene.world = world
@@ -255,7 +265,7 @@ def main():
         )
 
         # Distant stylized mountains / skyline.
-        for m in range(5):
+        for m in range(4):
             x = -9 + m * 4.5
             bpy.ops.mesh.primitive_cone_add(
                 vertices=6,
@@ -270,7 +280,7 @@ def main():
             env_objects.append(mountain)
 
         # A few simple props to give each scene depth.
-        for p in range(3):
+        for p in range(2):
             tree_x = -5 + p * 5
             trunk_mat = material(
                 f"Trunk_{index}_{p}", (0.22, 0.12, 0.07)
