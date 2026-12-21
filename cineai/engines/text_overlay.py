@@ -16,18 +16,20 @@ FONT_MAP = {
     "default": "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
 }
 
+
 def _resolve_font(lang: str) -> str:
     path = FONT_MAP.get(lang, FONT_MAP["default"])
     if Path(path).is_file():
         return path
-    # fallback if Noto package path differs
     for alt in (
         "/usr/share/fonts/truetype/noto/NotoNaskhArabic-Regular.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSansArabic-Regular.ttf",
         "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
     ):
         if Path(alt).is_file():
             return alt
     return FONT_MAP["default"]
+
 
 def make_caption_png(
     text: str,
