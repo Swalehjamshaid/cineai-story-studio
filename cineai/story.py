@@ -7,7 +7,7 @@ from typing import Any
 from cineai.config import settings
 
 
-MAX_SCENES = 60
+MAX_SCENES = max(8, min(int(settings.max_scenes), 60))
 MAX_FIELD_LENGTH = 3000
 
 
@@ -41,7 +41,7 @@ def _fallback_story(
 
     scenes: list[dict[str, Any]] = []
     for i in range(count):
-        title = titles[i % len(titles)]
+        title = titles[i] if i < len(titles) else f"Chapter {i + 1}: The Journey Continues"
         description = (
             f"The story develops from this idea: {idea_text}. "
             f"In this chapter, the protagonist takes a clear step forward. "
@@ -141,8 +141,8 @@ def _build_system_prompt(
     }
 
     return (
-        "You are a professional film screenwriter, live-action film director, "
-        "cinematographer and storyboard artist. Return ONLY one valid JSON object. Do not use "
+        "You are a professional animated-film screenwriter, storyboard artist, "
+        "and animation director. Return ONLY one valid JSON object. Do not use "
         "Markdown or add commentary. Follow this schema exactly:\n"
         + json.dumps(schema, ensure_ascii=False)
         + "\n\nSCREENPLAY REQUIREMENTS:\n"
@@ -158,9 +158,7 @@ def _build_system_prompt(
         "6. Write actions so a 3D animation system can attempt to stage them: "
         "walks to, turns toward, looks at, picks up, carries, places, waves, "
         "jumps, runs, sits, stands, flies, lands, opens, closes, hugs, or reacts.\n"
-        "7. For live-action cinema, specify physically plausible human movement, contact, weight, timing, clothing response, environment interaction and safe stunt choreography. "
-        "Avoid impossible poses, frozen characters and repetitive gestures. "
-        "If a character interacts with an object, name the object in props and "
+        "7. If a character interacts with an object, name the object in props and "
         "describe who touches it and what changes.\n"
         "8. The visual_prompt must describe the setting, foreground, background, "
         "lighting, character positions, expressions, props and composition. "

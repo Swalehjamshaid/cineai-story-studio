@@ -64,3 +64,14 @@ class StoryValidationTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_fallback_story_supports_long_form_scene_counts():
+    from cineai.story import _fallback_story, validate_story
+    result = _fallback_story(
+        "A young explorer discovers a hidden city and must save it from a storm.",
+        30, "Cinematic storybook", "General audience", "Adventurous"
+    )
+    validate_story(result, 30)
+    assert len(result["scenes"]) == 30
+    assert result["scenes"][-1]["title"].startswith("Chapter 30")

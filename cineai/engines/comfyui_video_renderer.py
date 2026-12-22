@@ -14,25 +14,15 @@ from pathlib import Path
 from typing import Any, Callable
 
 from cineai.engines.audio import create_narration, detect_script_language
-from cineai.engines.cinematic_direction import visual_direction, NEGATIVE_LIVE_ACTION
 
 ProgressCallback = Callable[[int, int, str], None] | None
-
-
-def _headers(json_body: bool = False) -> dict[str, str]:
-    headers: dict[str, str] = {}
-    if json_body:
-        headers["Content-Type"] = "application/json"
-    token = os.getenv("COMFYUI_API_TOKEN", "").strip()
-    if token:
-        headers["Authorization"] = f"Bearer {token}"
-    return headers
 
 
 def _request_json(url: str, payload: dict[str, Any] | None = None, timeout: int = 60) -> dict[str, Any]:
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
     request = urllib.request.Request(
-        url, data=data, headers=_headers(json_body=data is not None),
+        url, data=data,
+        headers={"Content-Type": "application/json"} if data is not None else {},
         method="POST" if data is not None else "GET",
     )
     with urllib.request.urlopen(request, timeout=timeout) as response:
@@ -45,8 +35,7 @@ def _download_output(base_url: str, item: dict[str, Any], destination: Path) -> 
         "subfolder": item.get("subfolder", ""),
         "type": item.get("type", "output"),
     })
-    request = urllib.request.Request(f"{base_url}/view?{query}", headers=_headers())
-    with urllib.request.urlopen(request, timeout=180) as response:
+    with urllib.request.urlopen(f"{base_url}/view?{query}", timeout=180) as response:
         destination.write_bytes(response.read())
     if not destination.is_file() or destination.stat().st_size < 1024:
         raise RuntimeError("ComfyUI returned an empty or invalid video file.")
@@ -57,68 +46,16 @@ def _scene_prompt(story: dict[str, Any], scene: dict[str, Any], index: int) -> s
         f"{c.get('name', 'Character')}: {c.get('description', '')}"
         for c in story.get("characters", []) if isinstance(c, dict)
     )
-    style = story.get("style", "Realistic Live-Action Cinema")
-    direction = visual_direction(style)
-    live_action = style == "Realistic Live-Action Cinema"
     return "\n".join(filter(None, [
         f"Film: {story.get('title', 'CineAI film')}",
-        f"Visual style: {style}",
-        f"Production direction: {direction}",
+        f"Visual style: {story.get('style', 'cinematic 3D animation')}",
         f"Character continuity: {cast}",
         f"Scene {index + 1}: {scene.get('title', '')}",
         str(scene.get("visual_prompt", "")),
         f"Action: {scene.get('action', scene.get('description', ''))}",
         f"Camera: {scene.get('camera', 'cinematic camera movement')}",
-        "Keep character identity, clothing and environment consistent. Require physically coherent continuous motion, not a still image. " + (f"Negative constraints: {NEGATIVE_LIVE_ACTION}" if live_action else "") + " No text, logos or watermark.",
+        "Keep character identity, clothing and environment consistent. No text, logos or watermark.",
     ]))
-
-
-def check_comfyui_connection(base_url: str | None = None, timeout: int = 15) -> dict[str, Any]:
-    """Check a ComfyUI server and return basic device/queue metadata."""
-    base = (base_url or os.getenv("COMFYUI_URL", "http://127.0.0.1:8188")).rstrip("/")
-    stats = _request_json(f"{base}/system_stats", timeout=timeout)
-    queue = _request_json(f"{base}/queue", timeout=timeout)
-    return {"ok": True, "system": stats, "queue": queue}
-
-
-def _apply_workflow_configuration(workflow: dict[str, Any], prompt: str) -> None:
-    """Apply prompt and optional node overrides to an API-format workflow.
-
-    COMFYUI_INPUT_OVERRIDES accepts JSON like
-    {"node_id": {"steps": 20}, "another_node": {"width": 832, "height": 480}}.
-    This keeps node IDs workflow-specific instead of guessing them.
-    """
-    node_id = os.getenv("COMFYUI_PROMPT_NODE_ID", "").strip()
-    input_name = os.getenv("COMFYUI_PROMPT_INPUT", "text").strip()
-    if not node_id or node_id not in workflow:
-        raise RuntimeError("Set COMFYUI_PROMPT_NODE_ID to the text-prompt node ID in your API workflow.")
-    node_inputs = workflow[node_id].get("inputs", {})
-    if input_name not in node_inputs:
-        raise RuntimeError(f"Prompt input {input_name!r} was not found on ComfyUI node {node_id}.")
-    node_inputs[input_name] = prompt
-
-    negative_node = os.getenv("COMFYUI_NEGATIVE_PROMPT_NODE_ID", "").strip()
-    if negative_node:
-        negative_input = os.getenv("COMFYUI_NEGATIVE_PROMPT_INPUT", "text").strip()
-        if negative_node not in workflow or negative_input not in workflow[negative_node].get("inputs", {}):
-            raise RuntimeError("Configured negative-prompt node/input was not found in the API workflow.")
-        workflow[negative_node]["inputs"][negative_input] = NEGATIVE_LIVE_ACTION
-
-    overrides_raw = os.getenv("COMFYUI_INPUT_OVERRIDES", "").strip()
-    if overrides_raw:
-        try:
-            overrides = json.loads(overrides_raw)
-        except json.JSONDecodeError as exc:
-            raise RuntimeError("COMFYUI_INPUT_OVERRIDES must be valid JSON.") from exc
-        if not isinstance(overrides, dict):
-            raise RuntimeError("COMFYUI_INPUT_OVERRIDES must be a JSON object keyed by workflow node ID.")
-        for override_node, values in overrides.items():
-            if override_node not in workflow or not isinstance(values, dict):
-                raise RuntimeError(f"Invalid ComfyUI override for node {override_node!r}.")
-            for key, value in values.items():
-                if key not in workflow[override_node].get("inputs", {}):
-                    raise RuntimeError(f"Input {key!r} not found on ComfyUI node {override_node}.")
-                workflow[override_node]["inputs"][key] = value
 
 
 def render_comfyui_video(
@@ -135,6 +72,13 @@ def render_comfyui_video(
     workflow = json.loads(workflow_path.read_text(encoding="utf-8"))
     if not isinstance(workflow, dict) or not workflow:
         raise RuntimeError("COMFYUI_WORKFLOW_JSON must contain a non-empty API workflow object.")
+    node_id = os.getenv("COMFYUI_PROMPT_NODE_ID", "").strip()
+    input_name = os.getenv("COMFYUI_PROMPT_INPUT", "text").strip()
+    if not node_id or node_id not in workflow:
+        raise RuntimeError("Set COMFYUI_PROMPT_NODE_ID to the text-prompt node ID in your API workflow.")
+    node_inputs = workflow[node_id].get("inputs", {})
+    if input_name not in node_inputs:
+        raise RuntimeError(f"Prompt input {input_name!r} was not found on ComfyUI node {node_id}.")
 
     scenes = story.get("scenes", [])
     if not scenes:
@@ -147,15 +91,9 @@ def render_comfyui_video(
     timeout = max(120, min(int(os.getenv("COMFYUI_TIMEOUT", "1800")), 7200))
     poll_interval = max(1, min(int(os.getenv("COMFYUI_POLL_INTERVAL", "3")), 15))
 
-    # Fail early with a useful message before starting an expensive model run.
-    try:
-        check_comfyui_connection(base)
-    except Exception as exc:
-        raise RuntimeError(f"Cannot reach ComfyUI at {base}. Check COMFYUI_URL, network access and authentication: {exc}") from exc
-
     for index, scene in enumerate(scenes):
         job = json.loads(json.dumps(workflow))
-        _apply_workflow_configuration(job, _scene_prompt(story, scene, index))
+        job[node_id]["inputs"][input_name] = _scene_prompt(story, scene, index)
         submitted = _request_json(f"{base}/prompt", {"prompt": job}, timeout=60)
         prompt_id = submitted.get("prompt_id")
         if not prompt_id:
@@ -170,7 +108,6 @@ def render_comfyui_video(
                 item for output in outputs.values() if isinstance(output, dict)
                 for key in ("videos", "gifs") for item in output.get(key, [])
                 if isinstance(item, dict) and item.get("filename")
-                and Path(item["filename"]).suffix.lower() in {".mp4", ".webm", ".mov", ".mkv"}
             ]
             if files:
                 clip = temp_dir / f"scene_{index:02d}.mp4"

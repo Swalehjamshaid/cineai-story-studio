@@ -129,26 +129,29 @@ with st.sidebar:
     st.divider()
 
     st.markdown("**Production setup**")
+    target_minutes = st.selectbox("Movie duration", [1, 3, 5, 10, 15, 20, 30], index=3)
+    target_seconds = target_minutes * 60
+    default_scenes = min(60, max(2, target_seconds // 20))
     scene_count = st.slider(
-        "Scenes", min_value=2, max_value=min(60, settings.max_scenes), value=12
+        "Story scenes", min_value=2, max_value=60, value=int(default_scenes),
+        help="More scenes create a more detailed story. Long movies need a long-form screenplay."
     )
-    scene_seconds = st.slider(
-        "Duration per scene (seconds)", min_value=3, max_value=10, value=10
-    )
+    scene_seconds = max(3, int(target_seconds / scene_count))
+    st.caption(f"Target runtime: {target_minutes} min · approx. {scene_seconds} sec per scene")
 
+    blender_configured = (shutil.which(os.getenv("BLENDER_PATH", "blender")) is not None
+                          or Path(os.getenv("BLENDER_PATH", "/usr/bin/blender")).is_file())
+    engine_options = ["Fast Cinematic (CPU)", "Illustrated Movie"]
+    if blender_configured:
+        engine_options.append("Blender 3D Movie")
     production_engine = st.selectbox(
-        "Production engine",
-        ["ComfyUI (Open Source)", "Blender 3D Movie", "Illustrated Movie"],
-        index=0,
-        help="For realistic live-action video choose ComfyUI connected to a GPU workflow. Blender and illustrated rendering are open-source alternatives but are not photorealistic AI video.",
+        "Production engine", engine_options, index=0,
+        help="Self-contained Railway CPU rendering. Fast Cinematic uses original scene artwork, FFmpeg motion and narration. Blender creates procedural 3D scenes but is slower."
     )
 
     visual_style = st.selectbox(
         "Visual direction",
         [
-            "Realistic Live-Action Cinema",
-            "Pixar-style 3D Animation",
-            "Anime Cinema",
             "Cinematic storybook",
             "Motion comic",
             "Anime-inspired original artwork",
@@ -173,16 +176,17 @@ with st.sidebar:
     blender_resolution = st.selectbox(
         "Resolution",
         ["640 × 360 (Fast Preview)", "1280 × 720 (HD)"],
-        index=1,
+        index=0,
         help="Use Fast Preview on Railway CPU. HD takes substantially longer.",
     )
     blender_fps = st.selectbox(
         "Frames per second",
         [8, 12, 15, 24],
-        index=3,
+        index=1,
         help="24 FPS is the production default. Lower frame rates are faster for local previews.",
     )
     render_threads = st.selectbox("CPU render threads", [1, 2, 3, 4], index=1)
+    st.caption("Fast Cinematic is the recommended Railway CPU mode. It does not create full character animation.")
 
     st.divider()
     st.markdown("**Audio production**")
@@ -212,8 +216,11 @@ with st.sidebar:
         ("FFprobe", shutil.which(os.getenv("FFPROBE_PATH", "ffprobe")) is not None, "Output validation"),
         ("Piper TTS", shutil.which(os.getenv("PIPER_PATH", "piper")) is not None, "Local neural voice; model also required"),
         ("eSpeak NG", shutil.which("espeak-ng") is not None or shutil.which("espeak") is not None, "Offline speech fallback"),
-        ("ComfyUI", bool(os.getenv("COMFYUI_URL") and os.getenv("COMFYUI_WORKFLOW_JSON")), "External/local GPU workflow configured"),
-        ("Wan video model", bool(os.getenv("COMFYUI_WORKFLOW_JSON") and os.getenv("COMFYUI_PROMPT_NODE_ID")), "Wan works through a compatible ComfyUI API workflow"),
+        ("ComfyUI", bool(os.getenv("COMFYUI_URL") and os.getenv("COMFYUI_WORKFLOW_JSON")
+            and Path(os.getenv("COMFYUI_WORKFLOW_JSON", "")).is_file()
+            and os.getenv("COMFYUI_PROMPT_NODE_ID")), "Requires reachable GPU host, API workflow file and prompt node"),
+        ("Wan video model", bool(os.getenv("COMFYUI_WORKFLOW_JSON") and Path(os.getenv("COMFYUI_WORKFLOW_JSON", "")).is_file()
+            and os.getenv("COMFYUI_PROMPT_NODE_ID")), "Wan is available only through a compatible ComfyUI workflow"),
         ("Kokoro TTS", bool(os.getenv("KOKORO_TTS_URL")), "Self-hosted neural voice endpoint configured"),
         ("OpenToonz", shutil.which("opentoonz") is not None, "Optional 2D animation tool"),
     ]
@@ -302,9 +309,7 @@ if generate:
             with st.spinner("Building your screenplay and scene plan..."):
                 prompt = (
                     idea.strip()
-                    + f"\n\nMOVIE GENRE: {genre}. Create the screenplay firmly within this genre. "
-                    f"VISUAL STYLE: {visual_style}. For realistic live-action cinema, write filmable physical actions, shot coverage, stunt-safe choreography, human reactions and practical locations. "
-                    f"Produce exactly {scene_count} complete scenes; each scene must have a distinct action and camera setup."
+                    + f"\n\nMOVIE GENRE: {genre}. Create the screenplay firmly within this genre."
                     + language_instruction(language)
                 )
                 story = generate_story(
@@ -319,6 +324,9 @@ if generate:
             st.session_state["cineai_story"] = story
             st.session_state["cineai_settings"] = {
                 "scene_seconds": scene_seconds,
+                "target_seconds": target_seconds,
+                "target_minutes": target_minutes,
+                "scene_count": scene_count,
                 "style": visual_style,
                 "genre": genre,
                 "language": language_code,
@@ -385,7 +393,16 @@ if story:
     selected_language = cfg.get("language", "en")
     selected_language_name = cfg.get("language_name", selected_language)
 
-    if selected_engine == "ComfyUI (Open Source)":
+    if "setup required" in selected_engine:
+        st.error("This engine is not configured on Railway. Select Fast Cinematic (CPU), or complete the setup variables before choosing this engine.")
+    elif selected_engine == "AI Video (Replicate)":
+        st.info(
+            "AI Video creates a separate generated video clip for every screenplay scene, "
+            "then assembles them into a 1280 × 720, 24 FPS movie. Configure "
+            "REPLICATE_API_TOKEN, REPLICATE_MODEL and (if needed) REPLICATE_INPUT_JSON "
+            "in Railway Variables before rendering."
+        )
+    elif selected_engine == "ComfyUI (Open Source)":
         st.info(
             "ComfyUI runs an exported open-source video workflow on your own GPU computer. "
             "Configure COMFYUI_URL, COMFYUI_WORKFLOW_JSON, COMFYUI_PROMPT_NODE_ID and COMFYUI_PROMPT_INPUT. "
@@ -398,14 +415,11 @@ if story:
             "eSpeak NG is retained only as a last-resort fallback."
         )
     else:
-        st.info("Illustrated Movie uses the lightweight still-art animation renderer.")
+        st.info("Illustrated Movie uses still artwork with camera motion. For a 10-minute Railway CPU production, Fast Cinematic (CPU) is the recommended route.")
 
     st.caption(
         f"Engine: {selected_engine} · Language: {selected_language_name} · Narration: Kokoro neural TTS → local Piper neural TTS → eSpeak fallback"
     )
-
-    if cfg.get("style") == "Realistic Live-Action Cinema" and selected_engine != "ComfyUI (Open Source)":
-        st.error("Realistic Live-Action Cinema requires an actual AI video engine. Select ComfyUI with a compatible GPU video workflow; Blender and Illustrated Movie cannot meet this visual target.")
 
     with st.form("cineai_render_confirmation"):
         approved = st.checkbox(
@@ -433,22 +447,30 @@ if story:
                     with tempfile.TemporaryDirectory(prefix="cineai-") as tmp:
                         output = Path(tmp) / "cineai_movie.mp4"
 
-                        if selected_engine == "ComfyUI (Open Source)":
-                            from cineai.engines.comfyui_video_renderer import render_comfyui_video
-                            progress.progress(8, text="Connecting to your local ComfyUI video engine...")
-                            def comfy_progress(done, total, message):
+                        if "setup required" in selected_engine:
+                            raise RuntimeError("Selected video engine is not configured. Set the required Railway variables and verify connectivity first.")
+                        if selected_engine in ("Fast Cinematic (CPU)", "Illustrated Movie"):
+                            from cineai.engines.fast_movie_renderer import render_fast_movie
+                            target_seconds = int(cfg.get("target_seconds", len(story.get("scenes", [])) * int(cfg.get("scene_seconds", 10))))
+                            def fast_progress(done, total, message):
                                 pct = min(92, 8 + int(84 * done / max(1, total)))
                                 progress.progress(pct, text=message)
                                 elapsed = max(1.0, time.monotonic() - elapsed_started)
+                                rate = done / elapsed
+                                eta = (total - done) / rate if rate > 0 else 0
                                 timing_cols[0].metric("Completed", f"{pct}%")
                                 timing_cols[1].metric("Elapsed", f"{int(elapsed)} sec")
-                                timing_cols[2].metric("Estimated remaining", f"{int(elapsed * (100-pct) / max(pct,1))} sec" if pct else "Calculating…")
-                                status_line.caption(message + " · ETA is an estimate.")
-                            render_comfyui_video(
-                                story=story, output_path=output,
-                                scene_seconds=int(cfg.get("scene_seconds", 5)),
-                                language=selected_language, progress_callback=comfy_progress,
+                                timing_cols[2].metric("Estimated remaining", f"{int(eta)} sec" if rate > 0 else "Calculating…")
+                                status_line.caption(message + " · ETA is based on completed scenes; final audio and muxing follow.")
+                            width = 640 if "640" in cfg.get("blender_resolution", "") else 1280
+                            height = 360 if width == 640 else 720
+                            render_fast_movie(
+                                story=story, output_path=output, duration_seconds=target_seconds,
+                                style=cfg.get("style", "Cinematic storybook"), language=selected_language,
+                                width=width, height=height, fps=min(int(cfg.get("blender_fps", 12)), 12),
+                                progress_callback=fast_progress,
                             )
+                            progress.progress(95, text="Validating final MP4...")
                         elif selected_engine == "Blender 3D Movie":
                             try:
                                 from cineai.engines.blender_renderer import render_3d_movie

@@ -1,59 +1,42 @@
-# CineAI Story Studio — Open-source-first Railway + GPU edition
+# CineAI Story Studio — Railway Hobby Self-Contained Edition
 
-CineAI is a Python/Streamlit film-production application designed to use an existing Railway PostgreSQL database for job metadata and a separately hosted, self-controlled ComfyUI GPU worker for neural video generation. It also includes Blender procedural 3D, Pillow-based illustrated output, FFmpeg post-production, and local speech fallbacks.
+This edition is designed for a single Railway Hobby application service and its existing Railway PostgreSQL database. It does not require ComfyUI, a separate GPU worker, Replicate, or another paid video-generation API.
 
-## What this ZIP does—and does not do
+## Deploy
 
-**Included:** CineAI app, PostgreSQL job metadata integration, ComfyUI HTTP adapter, cinematic prompt direction, Blender/illustration engines, FFmpeg assembly, setup diagnostics, tests, and GPU-worker setup instructions.
+1. Replace the contents of the GitHub repository `Swalehjamshaid/cineai-story-studio` with the contents of this ZIP.
+2. Commit to the branch connected to Railway.
+3. Redeploy the existing CineAI service.
+4. Keep your existing `DATABASE_URL` reference to the CineAI PostgreSQL service. `GROQ_API_KEY` is optional and is used only for screenplay assistance if already configured.
 
-**Not bundled:** GPU hardware, CUDA drivers, ComfyUI itself, Wan 2.1 model weights, custom ComfyUI nodes, or a workflow-specific API JSON. These are large/version-specific and must be installed on the GPU host. A compatible API workflow must be exported and configured before photorealistic AI video generation can run.
+The Dockerfile installs Blender, FFmpeg and eSpeak NG. Railway will build these packages during deployment. No additional video-service variables are required.
 
-The application does not call a paid hosted video-generation API. Groq screenplay assistance is optional and is a hosted external service; use the built-in fallback screenplay path if you require the entire generation chain to stay self-hosted. The GPU video path uses ComfyUI and whichever open model/checkpoint you have lawfully installed. Check each model and node licence before commercial use.
+## Rendering engines
 
-## Architecture
+- **Fast Cinematic (CPU)** — default. Generates scene artwork, applies FFmpeg camera movement, adds narration when a supported local voice is installed, and assembles an MP4. This is the fastest self-contained option, but it is an illustrated motion-comic/storybook style, not photorealistic live-action or full character animation.
+- **Blender 3D Movie** — procedural 3D scenes and animated camera/character actions. It is more computationally expensive and may render slowly on Railway Hobby CPU.
+- **Illustrated Movie** — uses the same CPU-friendly illustrated production path.
 
-- **Railway app service:** Streamlit UI, screenplay workflow, PostgreSQL job metadata, render orchestration.
-- **GPU host:** ComfyUI + Wan-compatible workflow + model files.
-- **Post-production:** FFmpeg normalizes and joins generated clips; local narration is attempted when scene narration is present.
-- **Database:** keeps using the existing `DATABASE_URL`; the app creates/uses its CineAI render-job table and does not need to replace your database.
+External ComfyUI and Replicate choices are removed from the user interface so a user does not select an engine that needs an external service.
 
-Railway's CPU service is not the Wan inference engine. Do not put the video diffusion workload on the Railway Hobby CPU service and expect high-speed photorealism.
+## Speed settings
 
-## Deploy to your existing Railway project
+Fast Cinematic defaults to a Railway-friendly 640×360 profile and 12 FPS, with FFmpeg `ultrafast` encoding. Longer runtimes and more scenes still require more CPU time. A ten-minute film is supported as a requested output duration, but completing it in five minutes is not guaranteed and should not be assumed on Railway Hobby.
 
-1. Back up the current repository.
-2. Replace the repository contents with the contents of this ZIP (the project files are inside `cineai-story-studio/`).
-3. Commit and push to the branch connected to your Railway app service.
-4. Keep the existing CineAI PostgreSQL `DATABASE_URL` reference. Do not substitute the database used by any other application.
-5. Keep `GROQ_API_KEY` only if you want optional hosted screenplay assistance. Without it, use the fallback screenplay path.
-6. Deploy and verify the Streamlit app health/logs.
+## Important quality boundary
 
-The ZIP cannot log in to GitHub or Railway and cannot change deployment settings for you.
+Railway Hobby CPU can produce self-contained illustrated motion videos and procedural 3D renders. It cannot provide Wan 2.1-class photorealistic text-to-video inference without suitable GPU compute. This package does not claim otherwise. It does not include model weights or hidden paid services.
 
-## Connect the open-source GPU engine
+## Environment
 
-Follow [`gpu-worker/README.md`](gpu-worker/README.md) and [`docs/OPEN_SOURCE_VIDEO_SETUP.md`](docs/OPEN_SOURCE_VIDEO_SETUP.md). You must provide a running ComfyUI server, compatible video workflow exported in API format, real prompt-node ID/input, and a secure network route from Railway to that host.
+- `DATABASE_URL` — existing Railway PostgreSQL connection/reference.
+- `GROQ_API_KEY` — optional screenplay-generation key, if you already use it.
+- `GROQ_MODEL` — optional model name.
+- `CINEAI_WIDTH`, `CINEAI_HEIGHT`, `CINEAI_FPS`, `CINEAI_MAX_SCENES` — optional render settings.
 
-Configure the variables shown in `.env.comfyui.example`. The workflow file must exist inside the deployed app container at `COMFYUI_WORKFLOW_JSON`. Node IDs are workflow-specific and cannot be filled in until the actual workflow JSON is available.
-
-## First test
-
-Use one scene and a 5-second output at a modest resolution (e.g. 832x480 if supported by your workflow). Confirm the ComfyUI workflow emits an MP4/WebM/MOV/MKV output in its history. The adapter currently recognizes video outputs under `videos` or `gifs` fields. Review [`docs/REFERENCE_VIDEO_TARGET.md`](docs/REFERENCE_VIDEO_TARGET.md) against your supplied reference clip before increasing quality settings.
-
-## Speed and quality reality
-
-- A stronger GPU and sufficient VRAM can improve throughput, but the workflow, model precision, resolution, frame count, and offloading settings also matter.
-- 24 GB VRAM is a practical starting point for selected quantized/offloaded Wan workflows, not a universal guarantee. 48–80 GB offers more headroom for larger workflows.
-- A 10-minute finished movie in five minutes is not a realistic guaranteed target on one consumer GPU. It requires many generated shots plus editing, audio, retries, and quality control.
-- No source ZIP can guarantee “world-class” output. Validate the actual 5-second sample first.
-
-## Tests
-
-From the project directory:
+## Local tests
 
 ```bash
 python -m compileall -q .
 python -m unittest discover -s tests -v
 ```
-
-These are code-level tests and do not validate a real GPU, model weights, external ComfyUI workflow, or final visual quality. See `docs/TEST_REPORT.md` for the original package notes and run the tests again in your deployment environment.
