@@ -49,6 +49,6 @@ def test_language_and_movie_download_controls_remain():
 def test_fast_cpu_engine_and_long_form_duration_are_wired():
     source = app_source()
     assert "Fast Cinematic (CPU)" in source
-    assert 'target_minutes = st.selectbox("Movie duration", [1, 3, 5, 10, 15, 20, 30], index=3)' in source
+    assert '"5 seconds"' in source and '"10 minutes"' in source
     assert "render_fast_movie(" in source
     assert "target_seconds" in source

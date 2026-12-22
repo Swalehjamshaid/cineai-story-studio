@@ -27,14 +27,17 @@ def render_fast_movie(story: dict, output_path: str | Path, duration_seconds: in
     if not ffmpeg: raise RuntimeError("FFmpeg executable was not found.")
     scenes=story.get("scenes") or []
     if not scenes: raise ValueError("The screenplay contains no scenes.")
-    duration_seconds=max(30,min(int(duration_seconds),1800))
+    duration_seconds=max(5,min(int(duration_seconds),1800))
     width=max(320,min(int(width),1280)); height=max(180,min(int(height),720))
-    fps=max(8,min(int(fps),24))
+    fps=max(6,min(int(fps),24))
     output=Path(output_path).resolve(); output.parent.mkdir(parents=True,exist_ok=True)
     # Distribute exact target duration across authored scenes.
     base, remainder=divmod(duration_seconds,len(scenes))
     scene_durations=[base+(1 if i<remainder else 0) for i in range(len(scenes))]
     started=time.monotonic()
+    total_frames = duration_seconds * fps
+    print(f"[CineAI FAST] start duration={duration_seconds}s scenes={len(scenes)} "
+          f"resolution={width}x{height} fps={fps} frames={total_frames}", flush=True)
     with tempfile.TemporaryDirectory(prefix="cineai-fast-") as td:
         tmp=Path(td); clips=[]
         for i,(scene,secs) in enumerate(zip(scenes,scene_durations)):
@@ -48,7 +51,7 @@ def render_fast_movie(story: dict, output_path: str | Path, duration_seconds: in
                 "format=yuv420p")
             _run([ffmpeg,"-hide_banner","-loglevel","error","-y","-loop","1","-i",str(image),
                   "-vf",vf,"-frames:v",str(frames),"-an","-c:v","libx264","-preset","ultrafast",
-                  "-tune","stillimage","-crf","28","-threads",str(max(1,min(os.cpu_count() or 2,4))),
+                  "-tune","stillimage","-crf","25","-threads",str(max(1,min(os.cpu_count() or 2,4))),
                   "-pix_fmt","yuv420p",str(clip)],timeout=max(120,secs*30))
             clips.append(clip)
             if progress_callback:
@@ -67,4 +70,7 @@ def render_fast_movie(story: dict, output_path: str | Path, duration_seconds: in
         else:
             shutil.copyfile(silent,output)
     if not output.exists() or output.stat().st_size<1024: raise RuntimeError("Fast renderer produced no valid MP4.")
+    elapsed = max(0.001, time.monotonic() - started)
+    print(f"[CINEAI FAST] complete bytes={output.stat().st_size} elapsed={elapsed:.2f}s "
+          f"realtime_factor={duration_seconds/elapsed:.3f}x", flush=True)
     return output

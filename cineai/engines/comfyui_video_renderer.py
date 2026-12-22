@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from cineai.engines.audio import create_narration, detect_script_language
+from cineai.engines.cinematic_direction import visual_direction, NEGATIVE_LIVE_ACTION
 
 ProgressCallback = Callable[[int, int, str], None] | None
 
@@ -46,15 +47,18 @@ def _scene_prompt(story: dict[str, Any], scene: dict[str, Any], index: int) -> s
         f"{c.get('name', 'Character')}: {c.get('description', '')}"
         for c in story.get("characters", []) if isinstance(c, dict)
     )
+    style = story.get("style", "Realistic Live-Action Cinema")
+    direction = visual_direction(style)
     return "\n".join(filter(None, [
         f"Film: {story.get('title', 'CineAI film')}",
-        f"Visual style: {story.get('style', 'cinematic 3D animation')}",
+        f"Visual style: {style}",
+        f"Production direction: {direction}",
         f"Character continuity: {cast}",
         f"Scene {index + 1}: {scene.get('title', '')}",
         str(scene.get("visual_prompt", "")),
         f"Action: {scene.get('action', scene.get('description', ''))}",
         f"Camera: {scene.get('camera', 'cinematic camera movement')}",
-        "Keep character identity, clothing and environment consistent. No text, logos or watermark.",
+        "Keep character identity, clothing and environment consistent. " + (f"Negative constraints: {NEGATIVE_LIVE_ACTION}" if style == "Realistic Live-Action Cinema" else "") + " No text, logos or watermark.",
     ]))
 
 

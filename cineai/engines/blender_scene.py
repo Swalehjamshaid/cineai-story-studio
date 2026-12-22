@@ -538,7 +538,7 @@ def main():
     scene.render.threads_mode = "FIXED"
     scene.render.threads = max(1, min(4, os.cpu_count() or 2))
     try:
-        scene.eevee.taa_render_samples = 32
+        scene.eevee.taa_render_samples = max(4, min(32, int(os.getenv("CINEAI_EEVEE_SAMPLES", "8"))))
     except Exception:
         pass
 

@@ -129,8 +129,19 @@ with st.sidebar:
     st.divider()
 
     st.markdown("**Production setup**")
-    target_minutes = st.selectbox("Movie duration", [1, 3, 5, 10, 15, 20, 30], index=3)
-    target_seconds = target_minutes * 60
+    duration_choice = st.selectbox(
+        "Movie duration",
+        ["5 seconds", "30 seconds", "1 minute", "3 minutes", "5 minutes", "10 minutes", "15 minutes", "20 minutes", "30 minutes"],
+        index=5,
+        help="Short previews are recommended before long-form production.",
+    )
+    duration_seconds_map = {
+        "5 seconds": 5, "30 seconds": 30, "1 minute": 60,
+        "3 minutes": 180, "5 minutes": 300, "10 minutes": 600,
+        "15 minutes": 900, "20 minutes": 1200, "30 minutes": 1800,
+    }
+    target_seconds = duration_seconds_map[duration_choice]
+    target_minutes = max(1, round(target_seconds / 60))
     default_scenes = min(60, max(2, target_seconds // 20))
     scene_count = st.slider(
         "Story scenes", min_value=2, max_value=60, value=int(default_scenes),
@@ -181,12 +192,12 @@ with st.sidebar:
     )
     blender_fps = st.selectbox(
         "Frames per second",
-        [8, 12, 15, 24],
+        [6, 8, 12, 15, 24],
         index=1,
         help="24 FPS is the production default. Lower frame rates are faster for local previews.",
     )
     render_threads = st.selectbox("CPU render threads", [1, 2, 3, 4], index=1)
-    st.caption("Fast Cinematic is the recommended Railway CPU mode. It does not create full character animation.")
+    st.caption("Fast Cinematic is the recommended Railway CPU mode. It uses designed scene artwork and animated camera movement; Blender 3D adds procedural character movement but is substantially slower.")
 
     st.divider()
     st.markdown("**Audio production**")
@@ -467,7 +478,7 @@ if story:
                             render_fast_movie(
                                 story=story, output_path=output, duration_seconds=target_seconds,
                                 style=cfg.get("style", "Cinematic storybook"), language=selected_language,
-                                width=width, height=height, fps=min(int(cfg.get("blender_fps", 12)), 12),
+                                width=width, height=height, fps=min(int(cfg.get("blender_fps", 8)), 8),
                                 progress_callback=fast_progress,
                             )
                             progress.progress(95, text="Validating final MP4...")

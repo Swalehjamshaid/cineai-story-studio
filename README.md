@@ -40,3 +40,12 @@ Railway Hobby CPU can produce self-contained illustrated motion videos and proce
 python -m compileall -q .
 python -m unittest discover -s tests -v
 ```
+
+
+## Railway Hobby fast-render update
+
+This update adds 5-second and 30-second test durations, keeps Fast Cinematic (CPU) as the recommended default, improves the H.264 quality/size setting to CRF 25 while retaining the ultrafast encoder preset, and reduces Blender Eevee samples to 8 by default (override with `CINEAI_EEVEE_SAMPLES`).
+
+For quick Railway CPU output, select **Fast Cinematic (CPU)**. This engine uses scene artwork with FFmpeg camera movement; it is not photorealistic text-to-video or full skeletal character animation. Select **Blender 3D Movie** only when you prefer procedural 3D character movement and can accept substantially longer render times.
+
+The Fast Cinematic engine supports 5 seconds through 30 minutes. Runtime depends on Railway CPU allocation, resolution, FPS, number of scenes and narration. A 10-minute file can be produced, but no five-minute completion time or studio-grade live-action quality is guaranteed on Railway Hobby CPU.
