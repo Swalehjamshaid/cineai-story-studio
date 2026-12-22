@@ -27,7 +27,51 @@ from pathlib import Path
 from typing import Any
 
 import bpy
+import addon_utils
 from mathutils import Vector
+
+
+def enable_cycles_cpu():
+    """Load/register Blender's Cycles add-on before querying render engines."""
+    if not getattr(bpy.app.build_options, "cycles", False):
+        raise RuntimeError(
+            "This Blender binary was built without Cycles support "
+            f"(version={bpy.app.version_string}, binary={bpy.app.binary_path})."
+        )
+
+    try:
+        addon_utils.enable("cycles", default_set=True, persistent=True)
+    except Exception as exc:
+        raise RuntimeError(f"Could not enable Blender Cycles add-on: {exc}") from exc
+
+    try:
+        import cycles  # noqa: F401
+    except Exception as exc:
+        raise RuntimeError(f"Cycles module could not be imported: {exc}") from exc
+
+    scene = bpy.context.scene
+    engines = {
+        item.identifier
+        for item in scene.render.bl_rna.properties["engine"].enum_items
+    }
+    print(
+        "CINEAI_SCENE_CYCLES_DIAGNOSTIC "
+        f"version={bpy.app.version_string} "
+        f"binary={bpy.app.binary_path} "
+        f"compiled={bpy.app.build_options.cycles} "
+        f"engines={','.join(sorted(engines))}",
+        flush=True,
+    )
+    if "CYCLES" not in engines:
+        raise RuntimeError(
+            "Cycles add-on was enabled, but CYCLES is still missing from "
+            f"the render-engine list: {sorted(engines)}"
+        )
+
+    scene.render.engine = "CYCLES"
+    scene.cycles.device = "CPU"
+    print("CINEAI_SCENE_CYCLES_CPU_READY", flush=True)
+    return scene
 
 # Make the project package importable when Blender is launched from Railway.
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -518,17 +562,12 @@ def main():
     if not scenes:
         raise RuntimeError("No scenes supplied in story.json")
 
+    # Enable Cycles in this Blender process before checking available engines.
+    # Startup preflight and the movie-render subprocess are separate processes.
+    scene = enable_cycles_cpu()
+
     bpy.ops.object.select_all(action="SELECT")
     bpy.ops.object.delete(use_global=False)
-    scene = bpy.context.scene
-
-    # Railway has no guaranteed graphics device. Cycles CPU is the supported
-    # production renderer; do not silently fall back to Workbench/Eevee.
-    engines = {item.identifier for item in scene.render.bl_rna.properties["engine"].enum_items}
-    if "CYCLES" not in engines:
-        raise RuntimeError("This Blender build does not include Cycles.")
-    scene.render.engine = "CYCLES"
-    scene.cycles.device = "CPU"
     scene.cycles.samples = max(4, min(64, int(os.getenv("CINEAI_CYCLES_SAMPLES", "8"))))
     try:
         scene.cycles.use_denoising = True
