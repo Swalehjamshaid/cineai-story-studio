@@ -130,22 +130,25 @@ with st.sidebar:
 
     st.markdown("**Production setup**")
     scene_count = st.slider(
-        "Scenes", min_value=2, max_value=min(8, settings.max_scenes), value=3
+        "Scenes", min_value=2, max_value=min(60, settings.max_scenes), value=12
     )
     scene_seconds = st.slider(
-        "Duration per scene (seconds)", min_value=3, max_value=10, value=5
+        "Duration per scene (seconds)", min_value=3, max_value=10, value=10
     )
 
     production_engine = st.selectbox(
         "Production engine",
-        ["Blender 3D Movie", "ComfyUI (Open Source)", "Illustrated Movie", "AI Video (Replicate)"],
+        ["ComfyUI (Open Source)", "Blender 3D Movie", "Illustrated Movie"],
         index=0,
-        help="Blender is the default free, local 3D production engine. AI Video (Replicate) is optional and requires a separately billed provider.",
+        help="For realistic live-action video choose ComfyUI connected to a GPU workflow. Blender and illustrated rendering are open-source alternatives but are not photorealistic AI video.",
     )
 
     visual_style = st.selectbox(
         "Visual direction",
         [
+            "Realistic Live-Action Cinema",
+            "Pixar-style 3D Animation",
+            "Anime Cinema",
             "Cinematic storybook",
             "Motion comic",
             "Anime-inspired original artwork",
@@ -299,7 +302,9 @@ if generate:
             with st.spinner("Building your screenplay and scene plan..."):
                 prompt = (
                     idea.strip()
-                    + f"\n\nMOVIE GENRE: {genre}. Create the screenplay firmly within this genre."
+                    + f"\n\nMOVIE GENRE: {genre}. Create the screenplay firmly within this genre. "
+                    f"VISUAL STYLE: {visual_style}. For realistic live-action cinema, write filmable physical actions, shot coverage, stunt-safe choreography, human reactions and practical locations. "
+                    f"Produce exactly {scene_count} complete scenes; each scene must have a distinct action and camera setup."
                     + language_instruction(language)
                 )
                 story = generate_story(
@@ -380,14 +385,7 @@ if story:
     selected_language = cfg.get("language", "en")
     selected_language_name = cfg.get("language_name", selected_language)
 
-    if selected_engine == "AI Video (Replicate)":
-        st.info(
-            "AI Video creates a separate generated video clip for every screenplay scene, "
-            "then assembles them into a 1280 × 720, 24 FPS movie. Configure "
-            "REPLICATE_API_TOKEN, REPLICATE_MODEL and (if needed) REPLICATE_INPUT_JSON "
-            "in Railway Variables before rendering."
-        )
-    elif selected_engine == "ComfyUI (Open Source)":
+    if selected_engine == "ComfyUI (Open Source)":
         st.info(
             "ComfyUI runs an exported open-source video workflow on your own GPU computer. "
             "Configure COMFYUI_URL, COMFYUI_WORKFLOW_JSON, COMFYUI_PROMPT_NODE_ID and COMFYUI_PROMPT_INPUT. "
@@ -405,6 +403,9 @@ if story:
     st.caption(
         f"Engine: {selected_engine} · Language: {selected_language_name} · Narration: Kokoro neural TTS → local Piper neural TTS → eSpeak fallback"
     )
+
+    if cfg.get("style") == "Realistic Live-Action Cinema" and selected_engine != "ComfyUI (Open Source)":
+        st.error("Realistic Live-Action Cinema requires an actual AI video engine. Select ComfyUI with a compatible GPU video workflow; Blender and Illustrated Movie cannot meet this visual target.")
 
     with st.form("cineai_render_confirmation"):
         approved = st.checkbox(
@@ -432,26 +433,7 @@ if story:
                     with tempfile.TemporaryDirectory(prefix="cineai-") as tmp:
                         output = Path(tmp) / "cineai_movie.mp4"
 
-                        if selected_engine == "AI Video (Replicate)":
-                            from cineai.engines.ai_video_renderer import render_ai_video
-                            progress.progress(5, text="Connecting to AI video generation...")
-                            def ai_progress(done, total, message):
-                                pct = min(90, 5 + int(85 * done / max(1, total)))
-                                progress.progress(pct, text=message)
-                                elapsed = max(1.0, time.monotonic() - elapsed_started)
-                                timing_cols[0].metric("Completed", f"{pct}%")
-                                timing_cols[1].metric("Elapsed", f"{int(elapsed)} sec")
-                                timing_cols[2].metric("Estimated remaining", f"{int(elapsed * (100-pct) / max(pct,1))} sec" if pct else "Calculating…")
-                                status_line.caption(message + " · ETA is an estimate.")
-                            render_ai_video(
-                                story=story,
-                                output_path=output,
-                                scene_seconds=int(cfg.get("scene_seconds", 5)),
-                                language=selected_language,
-                                progress_callback=ai_progress,
-                            )
-                            progress.progress(95, text="Finalizing cinematic MP4...")
-                        elif selected_engine == "ComfyUI (Open Source)":
+                        if selected_engine == "ComfyUI (Open Source)":
                             from cineai.engines.comfyui_video_renderer import render_comfyui_video
                             progress.progress(8, text="Connecting to your local ComfyUI video engine...")
                             def comfy_progress(done, total, message):

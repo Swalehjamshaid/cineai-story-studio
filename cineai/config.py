@@ -9,6 +9,6 @@ class Settings:
     render_width: int = int(os.getenv("CINEAI_WIDTH", "1280"))
     render_height: int = int(os.getenv("CINEAI_HEIGHT", "720"))
     render_fps: int = int(os.getenv("CINEAI_FPS", "24"))
-    max_scenes: int = int(os.getenv("CINEAI_MAX_SCENES", "8"))
+    max_scenes: int = int(os.getenv("CINEAI_MAX_SCENES", "60"))
 
 settings = Settings()

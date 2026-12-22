@@ -1,79 +1,59 @@
-# CineAI Story Studio — Railway CPU Edition
+# CineAI Story Studio — Open-source-first Railway + GPU edition
 
-A single-service, CPU-based illustrated-film application using Python, Streamlit, Groq (optional screenplay assistance), Pillow, eSpeak NG and FFmpeg. It is designed for the existing Railway application service and existing Railway PostgreSQL database.
+CineAI is a Python/Streamlit film-production application designed to use an existing Railway PostgreSQL database for job metadata and a separately hosted, self-controlled ComfyUI GPU worker for neural video generation. It also includes Blender procedural 3D, Pillow-based illustrated output, FFmpeg post-production, and local speech fallbacks.
 
-## Deployment intent
-This package removes the separate video-worker dependency. There is no `VIDEO_WORKER_URL`, worker token, second Railway service, or Railway volume requirement. The application listens on Railway's injected `PORT`.
+## What this ZIP does—and does not do
 
-For the existing Railway project, the deployment prerequisites are the already-existing `DATABASE_URL` reference to the CineAI PostgreSQL service and (if AI screenplay generation is wanted) the existing `GROQ_API_KEY`. The app can create a fallback storyboard if Groq is unavailable. It creates only a new table named `cineai_render_jobs`; it does not alter other tables.
+**Included:** CineAI app, PostgreSQL job metadata integration, ComfyUI HTTP adapter, cinematic prompt direction, Blender/illustration engines, FFmpeg assembly, setup diagnostics, tests, and GPU-worker setup instructions.
 
-### One-time repository replacement (required)
-1. Replace the contents of the existing `Swalehjamshaid/cineai-story-studio` repository with the contents of this ZIP (the files are at the ZIP root).
-2. Commit/push to the connected `main` branch.
-3. In the existing Railway app service, ensure the Dockerfile path is `Dockerfile` (not `Dockerfile.worker`) and deploy the new commit.
-4. Keep the existing `DATABASE_URL` and `GROQ_API_KEY` variables. No new worker variables are needed.
+**Not bundled:** GPU hardware, CUDA drivers, ComfyUI itself, Wan 2.1 model weights, custom ComfyUI nodes, or a workflow-specific API JSON. These are large/version-specific and must be installed on the GPU host. A compatible API workflow must be exported and configured before photorealistic AI video generation can run.
 
-A code archive cannot push itself to GitHub or change a Railway service's settings. Those are the only manual deployment actions if the repository is not already updated. Do not change or reuse the separate WhatsApp AI Agent database.
+The application does not call a paid hosted video-generation API. Groq screenplay assistance is optional and is a hosted external service; use the built-in fallback screenplay path if you require the entire generation chain to stay self-hosted. The GPU video path uses ComfyUI and whichever open model/checkpoint you have lawfully installed. Check each model and node licence before commercial use.
 
-## What works in this edition
-- Story/screenplay generation with Groq and strict JSON validation.
-- Offline fallback storyboard when Groq is not configured.
-- Illustrated scene generation using Pillow.
-- Camera motion and H.264 MP4 encoding with FFmpeg.
-- Local narration attempt with eSpeak NG; if the requested language voice is unavailable, the movie is still rendered without narration.
-- PostgreSQL render-job metadata.
-- Single-service deployment; no external render-worker URL.
+## Architecture
 
-## Capability boundary
-This is an illustrated storybook / motion-comic renderer. It is not photorealistic AI text-to-video, advanced skeletal character animation, or a complete professional 3D animation suite. CPU-only Railway infrastructure cannot provide those capabilities simply by installing Python packages. This release is a stable foundation, not a claim that all planned international SaaS capabilities are complete.
+- **Railway app service:** Streamlit UI, screenplay workflow, PostgreSQL job metadata, render orchestration.
+- **GPU host:** ComfyUI + Wan-compatible workflow + model files.
+- **Post-production:** FFmpeg normalizes and joins generated clips; local narration is attempted when scene narration is present.
+- **Database:** keeps using the existing `DATABASE_URL`; the app creates/uses its CineAI render-job table and does not need to replace your database.
 
-## Cost and resource controls
-- No paid video API, GPU API, external TTS API, or separate worker is used.
-- Existing Railway app and database usage remain billable under the user's Railway plan.
-- Video rendering consumes CPU and memory; larger scenes or concurrent renders can increase usage and may exceed the service's memory limit.
-- The app limits scenes to 8, uses 720p by default, and renders synchronously in the existing app service.
-- MP4 bytes are held in Streamlit session memory for preview/download. Keep early films short; this is not yet suitable for heavy public traffic or large concurrent exports.
-- Use Railway usage controls and monitor actual metrics/invoices. No fixed monthly cost can be guaranteed from source code alone.
+Railway's CPU service is not the Wan inference engine. Do not put the video diffusion workload on the Railway Hobby CPU service and expect high-speed photorealism.
 
-## Environment variables
-- `DATABASE_URL`: existing Railway Postgres reference; optional for the UI, required for job-history writes.
-- `GROQ_API_KEY`: optional; without it, fallback screenplay generation is used.
-- `GROQ_MODEL`: optional; default `llama-3.3-70b-versatile`.
-- `CINEAI_WIDTH`: default 1280.
-- `CINEAI_HEIGHT`: default 720.
-- `CINEAI_FPS`: default 24.
-- `CINEAI_MAX_SCENES`: default 8.
+## Deploy to your existing Railway project
 
-## Local run
-Install FFmpeg and eSpeak NG, then run `pip install -r requirements.txt` and `streamlit run app.py`.
+1. Back up the current repository.
+2. Replace the repository contents with the contents of this ZIP (the project files are inside `cineai-story-studio/`).
+3. Commit and push to the branch connected to your Railway app service.
+4. Keep the existing CineAI PostgreSQL `DATABASE_URL` reference. Do not substitute the database used by any other application.
+5. Keep `GROQ_API_KEY` only if you want optional hosted screenplay assistance. Without it, use the fallback screenplay path.
+6. Deploy and verify the Streamlit app health/logs.
+
+The ZIP cannot log in to GitHub or Railway and cannot change deployment settings for you.
+
+## Connect the open-source GPU engine
+
+Follow [`gpu-worker/README.md`](gpu-worker/README.md) and [`docs/OPEN_SOURCE_VIDEO_SETUP.md`](docs/OPEN_SOURCE_VIDEO_SETUP.md). You must provide a running ComfyUI server, compatible video workflow exported in API format, real prompt-node ID/input, and a secure network route from Railway to that host.
+
+Configure the variables shown in `.env.comfyui.example`. The workflow file must exist inside the deployed app container at `COMFYUI_WORKFLOW_JSON`. Node IDs are workflow-specific and cannot be filled in until the actual workflow JSON is available.
+
+## First test
+
+Use one scene and a 5-second output at a modest resolution (e.g. 832x480 if supported by your workflow). Confirm the ComfyUI workflow emits an MP4/WebM/MOV/MKV output in its history. The adapter currently recognizes video outputs under `videos` or `gifs` fields. Review [`docs/REFERENCE_VIDEO_TARGET.md`](docs/REFERENCE_VIDEO_TARGET.md) against your supplied reference clip before increasing quality settings.
+
+## Speed and quality reality
+
+- A stronger GPU and sufficient VRAM can improve throughput, but the workflow, model precision, resolution, frame count, and offloading settings also matter.
+- 24 GB VRAM is a practical starting point for selected quantized/offloaded Wan workflows, not a universal guarantee. 48–80 GB offers more headroom for larger workflows.
+- A 10-minute finished movie in five minutes is not a realistic guaranteed target on one consumer GPU. It requires many generated shots plus editing, audio, retries, and quality control.
+- No source ZIP can guarantee “world-class” output. Validate the actual 5-second sample first.
 
 ## Tests
-Run `python -m compileall -q .` and `python -m unittest discover -s tests -v`.
 
-## International engineering baseline
-See `docs/ENGINEERING_STANDARDS.md` for the OWASP, accessibility, privacy, internationalization and reliability baseline, including gaps that must be closed before public multi-tenant launch. See `docs/COST_AND_LIMITS.md` for cost drivers and capacity limits.
+From the project directory:
 
-This package is not externally certified against OWASP ASVS, WCAG 2.2 AA, GDPR or any other standard. It documents a target and current controls honestly.
+```bash
+python -m compileall -q .
+python -m unittest discover -s tests -v
+```
 
-
-## AI video production (new)
-
-CineAI includes an optional **AI Video (Replicate)** engine. It generates a video
-clip for each screenplay scene, then normalizes, joins, and narrates the clips.
-Configure `REPLICATE_API_TOKEN` and `REPLICATE_MODEL` in Railway. Model-specific
-input fields can be supplied with `REPLICATE_INPUT_JSON`. Read
-[`docs/AI_VIDEO_SETUP.md`](docs/AI_VIDEO_SETUP.md) before selecting a Replicate
-model. AI video inference is performed by Replicate; Railway handles orchestration,
-PostgreSQL job records, FFmpeg assembly, and the Streamlit interface.
-
-Blender 3D and Illustrated Movie remain available as alternative engines. The
-Blender engine is procedural 3D, not photorealistic AI video.
-
-## Free / self-hosted video production options
-
-- **Blender 3D Movie** is the default production engine and uses the Blender executable in the Docker image.
-- **ComfyUI (Open Source)** is an optional integration for a ComfyUI server you control, using an exported API-format video workflow. Wan-compatible workflows can be used where hardware allows.
-- **FFmpeg**, **OpenCV** and **Pillow** provide post-production and image processing.
-- Voice generation uses Kokoro neural TTS when configured, then an optional local Piper model, then eSpeak NG as a fallback.
-
-See [`docs/OPEN_SOURCE_VIDEO_SETUP.md`](docs/OPEN_SOURCE_VIDEO_SETUP.md) and [`docs/NEURAL_VOICE_UPGRADE.md`](docs/NEURAL_VOICE_UPGRADE.md). The ComfyUI/Wan path requires suitable GPU hardware outside the Railway CPU web service. No free-software label means compute is free.
+These are code-level tests and do not validate a real GPU, model weights, external ComfyUI workflow, or final visual quality. See `docs/TEST_REPORT.md` for the original package notes and run the tests again in your deployment environment.
