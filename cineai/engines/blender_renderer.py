@@ -34,40 +34,132 @@ def _find_executable(configured: str, label: str) -> str:
 
 
 def _verify_cycles_runtime(blender: str) -> None:
-    """Enable the bundled Cycles add-on, then verify CPU rendering support."""
-    expression = (
-        "import bpy, addon_utils; "
-        "print('CINEAI_BLENDER_VERSION='+bpy.app.version_string); "
-        "print('CINEAI_BLENDER_EXECUTABLE='+bpy.app.binary_path); "
-        "print('CINEAI_CYCLES_COMPILED='+str(bpy.app.build_options.cycles)); "
-        "assert bpy.app.build_options.cycles, 'Cycles was not compiled into this Blender build'; "
-        "addon_utils.enable('cycles', default_set=True, persistent=True); "
-        "import cycles; "
-        "engines={e.identifier for e in bpy.context.scene.render.bl_rna.properties['engine'].enum_items}; "
-        "print('CINEAI_BLENDER_ENGINES='+','.join(sorted(engines))); "
-        "print('CINEAI_CYCLES_MODULE='+str(getattr(cycles, '__file__', 'loaded'))); "
-        "assert 'CYCLES' in engines, 'Cycles add-on did not register the CYCLES engine'; "
-        "bpy.context.scene.render.engine='CYCLES'; "
-        "bpy.context.scene.cycles.device='CPU'; "
-        "print('CINEAI_CYCLES_CPU_READY')"
+    """
+    Initialize and prove Cycles CPU rendering in the exact Blender executable
+    that will render the movie. Blender's startup process and render process
+    are separate, so this check explicitly enables the add-on every time.
+    """
+    expression = r"""
+import bpy
+import addon_utils
+import sys
+import traceback
+
+def cineai_log(key, value):
+    print("CINEAI_" + key + "=" + str(value), flush=True)
+
+cineai_log("BLENDER_VERSION", bpy.app.version_string)
+cineai_log("BLENDER_EXECUTABLE", bpy.app.binary_path)
+cineai_log("CYCLES_COMPILED", getattr(bpy.app.build_options, "cycles", False))
+cineai_log("PYTHON_VERSION", sys.version.split()[0])
+
+if not getattr(bpy.app.build_options, "cycles", False):
+    raise RuntimeError("This Blender binary was built without Cycles support.")
+
+try:
+    # Blender 5.x may ship Cycles in addons_core. Refresh the add-on
+    # registry before enabling it in this fresh --factory-startup process.
+    bpy.utils.refresh_script_paths()
+    modules = addon_utils.modules(refresh=True)
+    cycles_module = next(
+        (module for module in modules if module.__name__ == "cycles"),
+        None,
     )
+    cineai_log("CYCLES_MODULE_FOUND", cycles_module is not None)
+    cineai_log(
+        "CYCLES_MODULE_PATH",
+        getattr(cycles_module, "__file__", "not-found") if cycles_module else "not-found",
+    )
+
+    if cycles_module is None:
+        raise RuntimeError(
+            "Cycles is compiled into Blender but its Python add-on "
+            "could not be discovered by addon_utils."
+        )
+
+    # First use Blender's supported preferences operator, then addon_utils
+    # as a fallback. Both operate inside this exact Blender process.
+    enable_error = None
+    try:
+        bpy.ops.preferences.addon_enable(module="cycles")
+    except Exception as exc:
+        enable_error = repr(exc)
+        cineai_log("PREFERENCES_ENABLE_ERROR", enable_error)
+
+    try:
+        addon_utils.enable("cycles", default_set=True, persistent=True)
+    except Exception as exc:
+        cineai_log("ADDON_UTILS_ENABLE_ERROR", repr(exc))
+        if enable_error is not None:
+            raise RuntimeError(
+                "Both Blender add-on enable methods failed. "
+                f"preferences={enable_error}; addon_utils={exc!r}"
+            ) from exc
+
+    # Import after enabling so registration side effects have run.
+    import cycles
+    cineai_log("CYCLES_IMPORT_PATH", getattr(cycles, "__file__", "unknown"))
+
+    scene = bpy.context.scene
+    engines = {
+        item.identifier
+        for item in scene.render.bl_rna.properties["engine"].enum_items
+    }
+    cineai_log("BLENDER_ENGINES", ",".join(sorted(engines)))
+    cineai_log("CYCLES_ADDON_ENABLED", addon_utils.check("cycles"))
+
+    if "CYCLES" not in engines:
+        raise RuntimeError(
+            "Cycles module loaded but did not register the CYCLES render engine. "
+            f"Available engines: {sorted(engines)}"
+        )
+
+    scene.render.engine = "CYCLES"
+    scene.cycles.device = "CPU"
+    scene.cycles.samples = 1
+    scene.render.resolution_x = 32
+    scene.render.resolution_y = 32
+    scene.render.resolution_percentage = 100
+    scene.render.image_settings.file_format = "PNG"
+    scene.render.filepath = "/tmp/cineai_cycles_preflight.png"
+
+    # This is the decisive test: actually invoke Cycles on CPU.
+    bpy.ops.render.render(write_still=True)
+    cineai_log("CYCLES_CPU_READY", True)
+
+except Exception:
+    traceback.print_exc()
+    raise
+"""
     try:
         result = subprocess.run(
-            [blender, "--background", "--factory-startup", "--python-expr", expression],
-            capture_output=True, text=True, timeout=120, check=False,
+            [
+                blender,
+                "--background",
+                "--factory-startup",
+                "--python-expr",
+                expression,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=180,
+            check=False,
         )
     except subprocess.TimeoutExpired as exc:
-        raise RuntimeError("Blender runtime preflight timed out after 120 seconds.") from exc
+        raise RuntimeError(
+            "Blender Cycles CPU preflight timed out after 180 seconds."
+        ) from exc
 
-    output = (result.stdout or "") + "\\n" + (result.stderr or "")
+    output = (result.stdout or "") + "\n" + (result.stderr or "")
     for line in output.splitlines():
         if "CINEAI_" in line:
             print(line, flush=True)
 
-    if result.returncode != 0 or "CINEAI_CYCLES_CPU_READY" not in output:
+    if result.returncode != 0 or "CINEAI_CYCLES_CPU_READY=True" not in output:
         raise RuntimeError(
-            "The configured Blender executable could not initialize the Cycles CPU engine. "
-            f"Executable: {blender}. Runtime output: {output[-5000:]}"
+            "The configured Blender executable could not initialize and render "
+            "with the Cycles CPU engine. "
+            f"Executable: {blender}. Runtime output: {output[-12000:]}"
         )
 
 
@@ -292,7 +384,7 @@ def render_3d_movie(
 
         _report(0, "starting Blender")
         command = [
-            blender, "--background",
+            blender, "--background", "--factory-startup",
             "--threads", str(cpu_threads),
             "--python", str(SCENE_SCRIPT), "--",
             str(story_file), str(silent_video),
