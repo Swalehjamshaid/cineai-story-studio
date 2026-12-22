@@ -131,33 +131,35 @@ with st.sidebar:
     st.markdown("**Production setup**")
     duration_choice = st.selectbox(
         "Movie duration",
-        ["5 seconds", "30 seconds", "1 minute", "3 minutes", "5 minutes", "10 minutes", "15 minutes", "20 minutes", "30 minutes"],
-        index=5,
-        help="Short previews are recommended before long-form production.",
+        ["3 seconds", "5 seconds", "30 seconds", "1 minute", "3 minutes", "5 minutes", "10 minutes", "15 minutes", "20 minutes", "30 minutes"],
+        index=0,
+        help="Start with a 3-second acceptance test before longer productions.",
     )
     duration_seconds_map = {
-        "5 seconds": 5, "30 seconds": 30, "1 minute": 60,
+        "3 seconds": 3, "5 seconds": 5, "30 seconds": 30, "1 minute": 60,
         "3 minutes": 180, "5 minutes": 300, "10 minutes": 600,
         "15 minutes": 900, "20 minutes": 1200, "30 minutes": 1800,
     }
     target_seconds = duration_seconds_map[duration_choice]
     target_minutes = max(1, round(target_seconds / 60))
-    default_scenes = min(60, max(2, target_seconds // 20))
+    default_scenes = 1 if target_seconds <= 5 else min(60, max(2, target_seconds // 20))
     scene_count = st.slider(
-        "Story scenes", min_value=2, max_value=60, value=int(default_scenes),
+        "Story scenes", min_value=1, max_value=60, value=int(default_scenes),
         help="More scenes create a more detailed story. Long movies need a long-form screenplay."
     )
     scene_seconds = max(3, int(target_seconds / scene_count))
-    st.caption(f"Target runtime: {target_minutes} min · approx. {scene_seconds} sec per scene")
+    st.caption(f"Target runtime: {target_seconds} sec · approx. {scene_seconds} sec per scene" if target_seconds < 60 else f"Target runtime: {target_minutes} min · approx. {scene_seconds} sec per scene")
 
     blender_configured = (shutil.which(os.getenv("BLENDER_PATH", "blender")) is not None
                           or Path(os.getenv("BLENDER_PATH", "/usr/bin/blender")).is_file())
-    engine_options = ["Fast Cinematic (CPU)", "Illustrated Movie"]
+    engine_options = ["Professional 3D Film (Cycles CPU)", "Character Animation (CPU)", "Fast Cinematic (CPU)", "Illustrated Movie"]
+    if os.getenv("CINEAI_GPU_WORKER_URL") and os.getenv("CINEAI_GPU_TOKEN"):
+        engine_options.insert(0, "Wan 2.1 Cinematic (NVIDIA GPU)")
     if blender_configured:
         engine_options.append("Blender 3D Movie")
     production_engine = st.selectbox(
         "Production engine", engine_options, index=0,
-        help="Self-contained Railway CPU rendering. Fast Cinematic uses original scene artwork, FFmpeg motion and narration. Blender creates procedural 3D scenes but is slower."
+        help="Wan 2.1 uses a separate NVIDIA GPU worker for AI-generated cinematic video. CPU engines are stylized alternatives."
     )
 
     visual_style = st.selectbox(
@@ -186,18 +188,18 @@ with st.sidebar:
     st.markdown("**Blender render settings**")
     blender_resolution = st.selectbox(
         "Resolution",
-        ["640 × 360 (Fast Preview)", "1280 × 720 (HD)"],
-        index=0,
+        ["640 × 360 (Fast Preview)", "1280 × 720 (HD)", "1920 × 1080 (Full HD)"],
+        index=2,
         help="Use Fast Preview on Railway CPU. HD takes substantially longer.",
     )
     blender_fps = st.selectbox(
         "Frames per second",
         [6, 8, 12, 15, 24],
-        index=1,
+        index=4,
         help="24 FPS is the production default. Lower frame rates are faster for local previews.",
     )
     render_threads = st.selectbox("CPU render threads", [1, 2, 3, 4], index=1)
-    st.caption("Fast Cinematic is the recommended Railway CPU mode. It uses designed scene artwork and animated camera movement; Blender 3D adds procedural character movement but is substantially slower.")
+    st.caption("Professional 3D Film uses Blender Cycles CPU. Full HD at 24 FPS is the final-output target; use the 3-second acceptance preview first because CPU rendering can be slow.")
 
     st.divider()
     st.markdown("**Audio production**")
@@ -222,6 +224,7 @@ with st.sidebar:
     st.divider()
     st.markdown("**Open-source toolchain status**")
     tool_rows = [
+        ("Wan 2.1 GPU worker", bool(os.getenv("CINEAI_GPU_WORKER_URL") and os.getenv("CINEAI_GPU_TOKEN")), "Separate authenticated NVIDIA GPU service"),
         ("Blender 3D", shutil.which(os.getenv("BLENDER_PATH", "blender")) is not None or Path(os.getenv("BLENDER_PATH", "/usr/bin/blender")).is_file(), "Core 3D renderer"),
         ("FFmpeg", shutil.which(os.getenv("FFMPEG_PATH", "ffmpeg")) is not None, "Video/audio assembly"),
         ("FFprobe", shutil.which(os.getenv("FFPROBE_PATH", "ffprobe")) is not None, "Output validation"),
@@ -404,7 +407,9 @@ if story:
     selected_language = cfg.get("language", "en")
     selected_language_name = cfg.get("language_name", selected_language)
 
-    if "setup required" in selected_engine:
+    if selected_engine == "Wan 2.1 Cinematic (NVIDIA GPU)":
+        st.info("Wan 2.1 generates photorealistic AI video on your separate NVIDIA GPU worker. Railway remains responsible for the studio and PostgreSQL. Start with a single-scene 3-second acceptance test.")
+    elif "setup required" in selected_engine:
         st.error("This engine is not configured on Railway. Select Fast Cinematic (CPU), or complete the setup variables before choosing this engine.")
     elif selected_engine == "AI Video (Replicate)":
         st.info(
@@ -419,7 +424,7 @@ if story:
             "Configure COMFYUI_URL, COMFYUI_WORKFLOW_JSON, COMFYUI_PROMPT_NODE_ID and COMFYUI_PROMPT_INPUT. "
             "No paid video API is required; local GPU hardware is required for practical generation."
         )
-    elif selected_engine == "Blender 3D Movie":
+    elif selected_engine in ("Blender 3D Movie", "Professional 3D Film (Cycles CPU)"):
         st.info(
             "Blender renders procedural 3D scenes locally using the bundled Blender engine. "
             "For stronger neural narration, configure a self-hosted KokoroTTS endpoint or a local Piper voice model. "
@@ -460,8 +465,27 @@ if story:
 
                         if "setup required" in selected_engine:
                             raise RuntimeError("Selected video engine is not configured. Set the required Railway variables and verify connectivity first.")
-                        if selected_engine in ("Fast Cinematic (CPU)", "Illustrated Movie"):
-                            from cineai.engines.fast_movie_renderer import render_fast_movie
+                        if selected_engine == "Wan 2.1 Cinematic (NVIDIA GPU)":
+                            from cineai.engines.gpu_worker_client import render_on_gpu_worker
+                            def gpu_progress(pct, message):
+                                shown = min(94, max(5, int(pct * 0.90)))
+                                progress.progress(shown, text=message)
+                                elapsed = int(time.monotonic() - elapsed_started)
+                                timing_cols[0].metric("Completed", f"{pct}%")
+                                timing_cols[1].metric("Elapsed", f"{elapsed} sec")
+                                timing_cols[2].metric("Estimated remaining", "GPU worker calculating…")
+                                status_line.caption(message)
+                            render_on_gpu_worker(
+                                story=story, output_path=output,
+                                target_seconds=int(cfg.get("target_seconds", 3)),
+                                language=selected_language, progress_callback=gpu_progress,
+                            )
+                            progress.progress(95, text="Wan video generated — validating MP4…")
+                        elif selected_engine in ("Character Animation (CPU)", "Fast Cinematic (CPU)", "Illustrated Movie"):
+                            if selected_engine == "Character Animation (CPU)":
+                                from cineai.engines.character_animation import render_character_movie as render_fast_movie
+                            else:
+                                from cineai.engines.fast_movie_renderer import render_fast_movie
                             target_seconds = int(cfg.get("target_seconds", len(story.get("scenes", [])) * int(cfg.get("scene_seconds", 10))))
                             def fast_progress(done, total, message):
                                 pct = min(92, 8 + int(84 * done / max(1, total)))
@@ -482,7 +506,7 @@ if story:
                                 progress_callback=fast_progress,
                             )
                             progress.progress(95, text="Validating final MP4...")
-                        elif selected_engine == "Blender 3D Movie":
+                        elif selected_engine in ("Blender 3D Movie", "Professional 3D Film (Cycles CPU)"):
                             try:
                                 from cineai.engines.blender_renderer import render_3d_movie
                             except ImportError as exc:

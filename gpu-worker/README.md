@@ -1,43 +1,79 @@
-# CineAI GPU worker (self-hosted, open-source path)
+# CineAI NVIDIA GPU worker — Wan 2.1
 
-This folder contains a GPU diagnostic and a safe loopback launcher for an independently installed ComfyUI server. It deliberately does **not** bundle ComfyUI, Wan weights, custom nodes, CUDA drivers, or a ready-made workflow: those are large, hardware- and workflow-version-specific components and cannot be safely guessed or redistributed in this app ZIP.
+This is the separate inference service. Keep Streamlit and PostgreSQL on Railway; deploy this folder as a long-running container on an NVIDIA GPU host. It uses the open Apache-2.0 Wan 2.1 T2V 1.3B Diffusers model. Model weights download from Hugging Face on the first render and are cached in `/workspace/hf-cache`.
 
-## Host requirements
+## Hardware and quality expectations
 
-- NVIDIA GPU supported by the chosen PyTorch/CUDA build.
-- For Wan 2.1 I2V/T2V workflows, 24 GB VRAM is a practical starting point for selected quantized/offloaded workflows; higher VRAM (48–80 GB) gives more headroom. Exact needs depend on model variant, precision, resolution, frames, and custom nodes. No GPU guarantees a particular render speed.
-- Recent NVIDIA driver, matching CUDA-enabled PyTorch, ComfyUI, the exact Wan checkpoint(s), VAE/text encoders, and all custom nodes required by your selected workflow.
-- FFmpeg on the CineAI application container for final assembly.
+- The Wan 2.1 T2V 1.3B model is the lower-memory entry point for genuine AI-generated moving scenes. Its publisher reports about 8.19 GB VRAM and recommends 832×480 for this model.
+- An NVIDIA GPU with 16 GB VRAM is a practical starting point with CPU offload; 24 GB+ is recommended for smoother operation and more headroom. This is a deployment recommendation, not a guarantee that every card will fit or render at a particular speed.
+- The official Wan repository reports roughly four minutes for a five-second 480p generation on an RTX 4090 without optimization. A 3-second output is therefore not instant. Actual speed varies with GPU, steps, offload and software versions.
+- This is text-to-video generation. Character identity and clothing are described in every shot, but strict identity consistency across many shots is not guaranteed. The 3-second single-shot test is the first quality gate.
+- Wan 2.1 14B / Wan 2.2 Animate are higher-capability upgrade paths, but need substantially more VRAM and deployment work. Do not switch models until the 1.3B service is proven end-to-end.
 
-## Setup
+## Deploy the GPU worker
 
-1. Install ComfyUI from its official repository and follow its current installation instructions: https://github.com/Comfy-Org/ComfyUI
-2. Install a Wan 2.1 workflow and its required checkpoints/custom nodes using the model publisher's instructions: https://github.com/Wan-Video/Wan2.1
-3. Start ComfyUI and verify the UI works locally.
-4. Run `python gpu-worker/check_gpu.py` from an environment with the same CUDA-enabled PyTorch that ComfyUI uses.
-5. Export the workflow using **Save/Export API format**. Put that JSON in the CineAI app at the path configured by `COMFYUI_WORKFLOW_JSON`.
-6. Configure the exact positive prompt node ID/input and optional negative prompt node from that exported API JSON. Node IDs differ by workflow; this package intentionally does not fabricate them.
-7. Expose ComfyUI to Railway only through a private VPN/overlay network or an authenticated TLS reverse proxy. Never expose the unauthenticated ComfyUI port directly to the public internet. The supplied launcher binds to loopback by default.
+1. Provision a persistent NVIDIA GPU instance with Docker and NVIDIA Container Toolkit. Use an RTX 4090 / 24 GB class GPU or better if possible.
+2. Build this folder as the Docker build context:
 
-## Connect to Railway
+   ```bash
+   docker build -t cineai-wan-worker -f Dockerfile .
+   ```
 
-Set these on the CineAI Railway app service:
+3. Start it with a long random token and persistent cache/output volumes:
 
-```env
-COMFYUI_URL=https://YOUR_PRIVATE_GPU_HOST
-COMFYUI_WORKFLOW_JSON=/app/workflows/wan21_api.json
-COMFYUI_PROMPT_NODE_ID=YOUR_REAL_NODE_ID
-COMFYUI_PROMPT_INPUT=text
-COMFYUI_NEGATIVE_PROMPT_NODE_ID=YOUR_NEGATIVE_NODE_ID
-COMFYUI_NEGATIVE_PROMPT_INPUT=text
-COMFYUI_TIMEOUT=3600
-COMFYUI_POLL_INTERVAL=3
+   ```bash
+   docker run --gpus all -d --name cineai-wan \
+     -p 8000:8000 \
+     -e CINEAI_GPU_TOKEN='REPLACE_WITH_A_LONG_RANDOM_SECRET' \
+     -e CINEAI_INFERENCE_STEPS=30 \
+     -v cineai-hf-cache:/workspace/hf-cache \
+     -v cineai-outputs:/workspace/outputs \
+     cineai-wan-worker
+   ```
+
+4. Put the service behind HTTPS (GPU provider's HTTPS proxy or a TLS reverse proxy). Do not expose port 8000 over plain public HTTP. The API uses bearer-token authentication; HTTPS is still required to protect the token in transit.
+5. Check `GET /health`. It should report `cuda_available: true`, the NVIDIA GPU name and `token_configured: true`.
+6. On Railway, set these variables on the CineAI app service:
+
+   ```env
+   CINEAI_GPU_WORKER_URL=https://YOUR-SECURE-GPU-WORKER-HOST
+   CINEAI_GPU_TOKEN=THE_SAME_LONG_RANDOM_SECRET
+   CINEAI_GPU_RENDER_TIMEOUT=7200
+   CINEAI_GPU_POLL_SECONDS=4
+   ```
+
+7. Redeploy Railway. The `Wan 2.1 Cinematic (NVIDIA GPU)` engine will appear automatically when both URL and token are configured. Railway's existing `DATABASE_URL` remains unchanged.
+
+## 3-second acceptance test
+
+Run this from a machine with `ffprobe` installed after the GPU worker is healthy and Railway variables are set:
+
+```bash
+CINEAI_GPU_WORKER_URL=https://YOUR-SECURE-GPU-WORKER-HOST \
+CINEAI_GPU_TOKEN='YOUR_SECRET' \
+python gpu-worker/acceptance_test.py
 ```
 
-Only set the negative-node variables if your workflow has that node. Mount/include the exported workflow in the Railway app image at the configured path. If your proxy uses bearer authentication, set `COMFYUI_API_TOKEN` as a Railway secret. Do not put credentials in the ZIP, source control, or chat.
+The script submits one realistic human-character shot, waits for the actual Wan inference job, downloads the MP4, and verifies:
 
-## 5-second acceptance test
+- duration: 2.90–3.10 seconds
+- frame size: 832×480
+- frame rate: 24 FPS
+- non-trivial MP4 file size
 
-Start with one scene, 5 seconds, 832x480 or the nearest supported workflow dimensions, and a modest frame count. Confirm ComfyUI's history contains a video output (`videos` or `gifs`) with an MP4/WebM/MOV/MKV filename. The CineAI adapter currently expects that output shape. Only after the 5-second test works should you increase duration, resolution, or scene count.
+Those are technical acceptance checks. A human must also inspect the clip for realistic anatomy, continuous action, stable face/clothing, coherent camera motion and flicker. This acceptance test has not been run in this build environment because no NVIDIA GPU worker is attached.
 
-A 10-minute film is not expected to render in five minutes on a single consumer GPU. Long films require many clips, retries, audio, editing, storage, and quality review. Keep Railway for the web app/database/orchestration; keep inference on the GPU host.
+## API
+
+- `GET /health` — GPU and model readiness (does not load model weights).
+- `POST /v1/jobs` — submit `{ "story": {...}, "target_seconds": 3, "language": "en" }`.
+- `GET /v1/jobs/{job_id}` — poll progress.
+- `GET /v1/jobs/{job_id}/video` — download completed MP4.
+
+All `/v1/*` routes require `Authorization: Bearer <CINEAI_GPU_TOKEN>`.
+
+## Notes
+
+- First generation downloads several GB of model files; later jobs reuse the cache and loaded pipeline.
+- Jobs/status are held in worker memory. A worker restart loses active job state; completed MP4s remain in the mounted output volume. This initial build is a single-worker/single-GPU service.
+- Long films are assembled from generated shots and can take a long time and incur GPU charges. Start with 3 seconds, then 5 seconds, then expand gradually.

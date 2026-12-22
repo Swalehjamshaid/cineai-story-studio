@@ -52,3 +52,26 @@ def test_fast_cpu_engine_and_long_form_duration_are_wired():
     assert '"5 seconds"' in source and '"10 minutes"' in source
     assert "render_fast_movie(" in source
     assert "target_seconds" in source
+
+
+def test_wan_gpu_worker_engine_and_three_second_test_are_wired():
+    source = app_source()
+    assert '"3 seconds"' in source
+    assert '"Wan 2.1 Cinematic (NVIDIA GPU)"' in source
+    assert "render_on_gpu_worker(" in source
+    assert "CINEAI_GPU_WORKER_URL" in source
+    assert "CINEAI_GPU_TOKEN" in source
+
+
+def test_gpu_worker_has_authenticated_wan_pipeline_and_acceptance_test():
+    root = Path(__file__).resolve().parents[1]
+    worker = (root / "gpu-worker" / "main.py").read_text(encoding="utf-8")
+    acceptance = (root / "gpu-worker" / "acceptance_test.py").read_text(encoding="utf-8")
+    assert "WanPipeline" in worker
+    assert "Wan-AI/Wan2.1-T2V-1.3B-Diffusers" in worker
+    assert "compare_digest" in worker
+    assert '"/v1/jobs"' in worker
+    assert '"/v1/jobs/{job_id}/video"' in worker
+    assert '"target_seconds": 3' in acceptance
+    assert "832, 480" in acceptance
+    assert '"24/1"' in acceptance

@@ -1,51 +1,54 @@
-# CineAI Story Studio — Railway Hobby Self-Contained Edition
+# CineAI Story Studio — Railway CPU Edition
 
-This edition is designed for a single Railway Hobby application service and its existing Railway PostgreSQL database. It does not require ComfyUI, a separate GPU worker, Replicate, or another paid video-generation API.
+This ZIP is prepared for deployment as a single Railway service using your existing Railway PostgreSQL database. It does not require RunPod, an NVIDIA GPU, ComfyUI, Blender, Replicate, or another external video service.
 
-## Deploy
+## Deploy to Railway
 
-1. Replace the contents of the GitHub repository `Swalehjamshaid/cineai-story-studio` with the contents of this ZIP.
-2. Commit to the branch connected to Railway.
-3. Redeploy the existing CineAI service.
-4. Keep your existing `DATABASE_URL` reference to the CineAI PostgreSQL service. `GROQ_API_KEY` is optional and is used only for screenplay assistance if already configured.
+1. Extract this ZIP.
+2. Replace the contents of your GitHub repository `Swalehjamshaid/cineai-story-studio` with the contents of the `cineai-story-studio-main` folder.
+3. Commit and push to the branch connected to Railway.
+4. Railway builds using the included Dockerfile and starts Streamlit on Railway's `$PORT`.
+5. Keep your existing `DATABASE_URL` variable/reference unchanged.
+6. Optionally retain `GROQ_API_KEY` and `GROQ_MODEL` if you already use Groq for screenplay generation.
 
-The Dockerfile installs Blender, FFmpeg and eSpeak NG. Railway will build these packages during deployment. No additional video-service variables are required.
+No GPU-worker variables are required. If you previously added `CINEAI_GPU_WORKER_URL` or `CINEAI_GPU_TOKEN`, remove them from this CPU-only deployment to avoid showing an unavailable GPU option.
 
-## Rendering engines
+## Engines
 
-- **Fast Cinematic (CPU)** — default. Generates scene artwork, applies FFmpeg camera movement, adds narration when a supported local voice is installed, and assembles an MP4. This is the fastest self-contained option, but it is an illustrated motion-comic/storybook style, not photorealistic live-action or full character animation.
-- **Blender 3D Movie** — procedural 3D scenes and animated camera/character actions. It is more computationally expensive and may render slowly on Railway Hobby CPU.
-- **Illustrated Movie** — uses the same CPU-friendly illustrated production path.
+- **Character Animation (CPU)** — default. Draws illustrated characters with per-frame arm/leg movement, walking cycles and action poses; encodes an MP4 with FFmpeg. This is the best self-contained option here when visible moving characters matter.
+- **Fast Cinematic (CPU)** — faster illustrated scene art with camera movement; it is not full character animation.
+- **Illustrated Movie** — illustrated scene-based production.
 
-External ComfyUI and Replicate choices are removed from the user interface so a user does not select an engine that needs an external service.
+The first duration is set to **3 seconds** for a quick acceptance test. The CPU character engine supports 3 seconds and longer outputs, subject to Railway's memory, CPU and request limits.
 
-## Speed settings
+## Quality boundary
 
-Fast Cinematic defaults to a Railway-friendly 640×360 profile and 12 FPS, with FFmpeg `ultrafast` encoding. Longer runtimes and more scenes still require more CPU time. A ten-minute film is supported as a requested output duration, but completing it in five minutes is not guaranteed and should not be assumed on Railway Hobby.
+This package can run on Railway CPU and produce stylized 2D animated characters. It does **not** generate photorealistic human actors or diffusion-model video. Wan 2.1 inference requires a compatible NVIDIA GPU and is deliberately not included in this Railway-only package. A 3-second CPU acceptance test validates that the application, character renderer and MP4 encoding work; it does not validate photorealistic AI-video quality.
 
-## Important quality boundary
+## Railway variables
 
-Railway Hobby CPU can produce self-contained illustrated motion videos and procedural 3D renders. It cannot provide Wan 2.1-class photorealistic text-to-video inference without suitable GPU compute. This package does not claim otherwise. It does not include model weights or hidden paid services.
+Required:
 
-## Environment
+- `DATABASE_URL` — keep the existing Railway PostgreSQL reference.
 
-- `DATABASE_URL` — existing Railway PostgreSQL connection/reference.
-- `GROQ_API_KEY` — optional screenplay-generation key, if you already use it.
-- `GROQ_MODEL` — optional model name.
-- `CINEAI_WIDTH`, `CINEAI_HEIGHT`, `CINEAI_FPS`, `CINEAI_MAX_SCENES` — optional render settings.
+Optional:
 
-## Local tests
+- `GROQ_API_KEY`
+- `GROQ_MODEL`
+- `CINEAI_WIDTH` (default 640)
+- `CINEAI_HEIGHT` (default 360)
+- `CINEAI_FPS` (default 8)
+- `CINEAI_MAX_SCENES` (default 60)
+
+The Dockerfile installs FFmpeg, eSpeak NG and Noto fonts. No Blender package is installed, keeping the CPU deployment smaller.
+
+## Validation
+
+Run locally:
 
 ```bash
 python -m compileall -q .
-python -m unittest discover -s tests -v
+pytest -q
 ```
 
-
-## Railway Hobby fast-render update
-
-This update adds 5-second and 30-second test durations, keeps Fast Cinematic (CPU) as the recommended default, improves the H.264 quality/size setting to CRF 25 while retaining the ultrafast encoder preset, and reduces Blender Eevee samples to 8 by default (override with `CINEAI_EEVEE_SAMPLES`).
-
-For quick Railway CPU output, select **Fast Cinematic (CPU)**. This engine uses scene artwork with FFmpeg camera movement; it is not photorealistic text-to-video or full skeletal character animation. Select **Blender 3D Movie** only when you prefer procedural 3D character movement and can accept substantially longer render times.
-
-The Fast Cinematic engine supports 5 seconds through 30 minutes. Runtime depends on Railway CPU allocation, resolution, FPS, number of scenes and narration. A 10-minute file can be produced, but no five-minute completion time or studio-grade live-action quality is guaranteed on Railway Hobby CPU.
+After Railway deployment, select **3 seconds** and **Character Animation (CPU)**. Check Railway logs for `[CINEAI CHAR] start` and `[CINEAI CHAR] complete`, then inspect the MP4 before increasing duration.

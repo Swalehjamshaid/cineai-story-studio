@@ -27,7 +27,7 @@ def render_fast_movie(story: dict, output_path: str | Path, duration_seconds: in
     if not ffmpeg: raise RuntimeError("FFmpeg executable was not found.")
     scenes=story.get("scenes") or []
     if not scenes: raise ValueError("The screenplay contains no scenes.")
-    duration_seconds=max(5,min(int(duration_seconds),1800))
+    duration_seconds=max(3,min(int(duration_seconds),1800))
     width=max(320,min(int(width),1280)); height=max(180,min(int(height),720))
     fps=max(6,min(int(fps),24))
     output=Path(output_path).resolve(); output.parent.mkdir(parents=True,exist_ok=True)

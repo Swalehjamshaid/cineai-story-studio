@@ -522,13 +522,18 @@ def main():
     bpy.ops.object.delete(use_global=False)
     scene = bpy.context.scene
 
+    # Railway has no guaranteed graphics device. Cycles CPU is the supported
+    # production renderer; do not silently fall back to Workbench/Eevee.
     engines = {item.identifier for item in scene.render.bl_rna.properties["engine"].enum_items}
-    if "BLENDER_EEVEE_NEXT" in engines:
-        scene.render.engine = "BLENDER_EEVEE_NEXT"
-    elif "BLENDER_EEVEE" in engines:
-        scene.render.engine = "BLENDER_EEVEE"
-    else:
-        scene.render.engine = "BLENDER_WORKBENCH"
+    if "CYCLES" not in engines:
+        raise RuntimeError("This Blender build does not include Cycles.")
+    scene.render.engine = "CYCLES"
+    scene.cycles.device = "CPU"
+    scene.cycles.samples = max(8, min(64, int(os.getenv("CINEAI_CYCLES_SAMPLES", "16"))))
+    try:
+        scene.cycles.use_denoising = True
+    except Exception:
+        pass
 
     scene.render.resolution_x = width
     scene.render.resolution_y = height
@@ -537,10 +542,7 @@ def main():
     scene.render.image_settings.color_mode = "RGB"
     scene.render.threads_mode = "FIXED"
     scene.render.threads = max(1, min(4, os.cpu_count() or 2))
-    try:
-        scene.eevee.taa_render_samples = max(4, min(32, int(os.getenv("CINEAI_EEVEE_SAMPLES", "8"))))
-    except Exception:
-        pass
+    # CPU thread count is bounded by Railway's allocated container CPU.
 
     scene.view_settings.view_transform = "Standard"
     try:
