@@ -2,9 +2,17 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 
-def test_docker_installs_blender_and_ffmpeg():
+def test_docker_uses_official_blender_archive_not_distro_package():
     docker = (ROOT / "Dockerfile").read_text()
-    assert "blender ffmpeg" in docker
+    assert "download.blender.org/release/Blender5.2" in docker
+    assert "blender-${BLENDER_VERSION}-linux-x64.tar.xz" in docker
+    assert "apt-get install" in docker
+    assert "blender ffmpeg" not in docker
+
+def test_docker_checks_cycles_during_build():
+    docker = (ROOT / "Dockerfile").read_text()
+    assert "CINEAI_CYCLES_AVAILABLE" in docker
+    assert "CYCLES" in docker
 
 def test_professional_scene_uses_cycles_cpu():
     scene = (ROOT / "cineai/engines/blender_scene.py").read_text()
