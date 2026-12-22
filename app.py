@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import tempfile
+import shutil
+import os
+import time
 from pathlib import Path
 from typing import Any
 
@@ -197,6 +200,24 @@ with st.sidebar:
     )
     st.divider()
     st.caption("CPU-friendly • Open-source production tools")
+
+    st.divider()
+    st.markdown("**Open-source toolchain status**")
+    tool_rows = [
+        ("Blender 3D", shutil.which(os.getenv("BLENDER_PATH", "blender")) is not None or Path(os.getenv("BLENDER_PATH", "/usr/bin/blender")).is_file(), "Core 3D renderer"),
+        ("FFmpeg", shutil.which(os.getenv("FFMPEG_PATH", "ffmpeg")) is not None, "Video/audio assembly"),
+        ("FFprobe", shutil.which(os.getenv("FFPROBE_PATH", "ffprobe")) is not None, "Output validation"),
+        ("Piper TTS", shutil.which(os.getenv("PIPER_PATH", "piper")) is not None, "Local neural voice; model also required"),
+        ("eSpeak NG", shutil.which("espeak-ng") is not None or shutil.which("espeak") is not None, "Offline speech fallback"),
+        ("ComfyUI", bool(os.getenv("COMFYUI_URL") and os.getenv("COMFYUI_WORKFLOW_JSON")), "External/local GPU workflow configured"),
+        ("Wan video model", bool(os.getenv("COMFYUI_WORKFLOW_JSON") and os.getenv("COMFYUI_PROMPT_NODE_ID")), "Wan works through a compatible ComfyUI API workflow"),
+        ("Kokoro TTS", bool(os.getenv("KOKORO_TTS_URL")), "Self-hosted neural voice endpoint configured"),
+        ("OpenToonz", shutil.which("opentoonz") is not None, "Optional 2D animation tool"),
+    ]
+    for tool_name, available, purpose in tool_rows:
+        marker = "🟢" if available else "⚪"
+        st.caption(f"{marker} **{tool_name}** — {purpose}" + ("" if available else " · not detected/configured"))
+    st.caption("Green = executable/configuration detected, not proof of a successful render. GPU video models require compatible hardware and model files.")
 
     if db_ready:
         st.success("Database connected")
@@ -400,6 +421,12 @@ if story:
             st.error("Please confirm your screenplay review.")
         else:
             progress = st.progress(0, text="Preparing your movie...")
+            status_line = st.empty()
+            timing_cols = st.columns(3)
+            elapsed_started = time.monotonic()
+            timing_cols[0].metric("Completed", "0%")
+            timing_cols[1].metric("Elapsed", "0 sec")
+            timing_cols[2].metric("Estimated remaining", "Calculating…")
             try:
                 with st.spinner("Rendering your film. Please keep this page open..."):
                     with tempfile.TemporaryDirectory(prefix="cineai-") as tmp:
@@ -411,6 +438,11 @@ if story:
                             def ai_progress(done, total, message):
                                 pct = min(90, 5 + int(85 * done / max(1, total)))
                                 progress.progress(pct, text=message)
+                                elapsed = max(1.0, time.monotonic() - elapsed_started)
+                                timing_cols[0].metric("Completed", f"{pct}%")
+                                timing_cols[1].metric("Elapsed", f"{int(elapsed)} sec")
+                                timing_cols[2].metric("Estimated remaining", f"{int(elapsed * (100-pct) / max(pct,1))} sec" if pct else "Calculating…")
+                                status_line.caption(message + " · ETA is an estimate.")
                             render_ai_video(
                                 story=story,
                                 output_path=output,
@@ -425,6 +457,11 @@ if story:
                             def comfy_progress(done, total, message):
                                 pct = min(92, 8 + int(84 * done / max(1, total)))
                                 progress.progress(pct, text=message)
+                                elapsed = max(1.0, time.monotonic() - elapsed_started)
+                                timing_cols[0].metric("Completed", f"{pct}%")
+                                timing_cols[1].metric("Elapsed", f"{int(elapsed)} sec")
+                                timing_cols[2].metric("Estimated remaining", f"{int(elapsed * (100-pct) / max(pct,1))} sec" if pct else "Calculating…")
+                                status_line.caption(message + " · ETA is an estimate.")
                             render_comfyui_video(
                                 story=story, output_path=output,
                                 scene_seconds=int(cfg.get("scene_seconds", 5)),
@@ -447,6 +484,19 @@ if story:
                                 width, height = 640, 360
 
                             progress.progress(8, text="Starting Blender 3D renderer...")
+                            total_frames = max(1, len(story.get("scenes", [])) * int(cfg.get("scene_seconds", 3)) * int(cfg.get("blender_fps", 12)))
+                            def blender_progress(done, total, message):
+                                # Frame-level percentage is real Blender output; finalization is a separate stage.
+                                frame_pct = min(82, 8 + int(74 * done / max(1, total)))
+                                elapsed = max(1.0, time.monotonic() - elapsed_started)
+                                rate = done / elapsed
+                                remaining_frames = max(0, total - done)
+                                eta = remaining_frames / rate if rate > 0 else 0
+                                progress.progress(frame_pct, text=message)
+                                timing_cols[0].metric("Completed", f"{frame_pct}%")
+                                timing_cols[1].metric("Elapsed", f"{int(elapsed)} sec")
+                                timing_cols[2].metric("Estimated remaining", f"{int(eta)} sec" if rate > 0 else "Calculating…")
+                                status_line.caption(f"Blender frame progress: {done:,} / {total:,} · {rate:.2f} frames/sec · ETA is an estimate and updates during rendering.")
                             render_3d_movie(
                                 story=story,
                                 output_path=output,
@@ -456,7 +506,9 @@ if story:
                                 height=height,
                                 threads=int(cfg.get("render_threads", 2)),
                                 language=selected_language,
+                                progress_callback=blender_progress,
                             )
+                            progress.progress(88, text="Blender render complete — generating narration and final mix...")
                             progress.progress(95, text="Finalizing video and audio...")
                         else:
                             progress.progress(10, text="Starting illustrated renderer...")
@@ -477,6 +529,10 @@ if story:
                         video = output.read_bytes()
 
                 progress.progress(100, text="Movie ready")
+                timing_cols[0].metric("Completed", "100%")
+                timing_cols[1].metric("Elapsed", f"{int(time.monotonic() - elapsed_started)} sec")
+                timing_cols[2].metric("Estimated remaining", "0 sec")
+                status_line.success("All production stages completed and MP4 verified.")
 
                 job_id = None
                 if db_ready:

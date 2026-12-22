@@ -55,6 +55,44 @@ def _run(command: list[str], timeout: int, label: str) -> subprocess.CompletedPr
     return result
 
 
+
+
+def _run_blender_with_progress(command: list[str], timeout: int, label: str,
+                              total_frames: int, progress_callback=None) -> None:
+    """Stream Blender frame output and report real frame-based progress."""
+    import re
+    import time
+    started = time.monotonic()
+    proc = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                            text=True, bufsize=1, universal_newlines=True)
+    last_frame = 0
+    try:
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            line = line.rstrip()
+            if line:
+                print(f"[{label}] {line}", flush=True)
+            match = re.search(r"\bFra:\s*(\d+)", line)
+            if match:
+                last_frame = max(last_frame, min(total_frames, int(match.group(1))))
+                if progress_callback:
+                    try:
+                        progress_callback(last_frame, total_frames,
+                                          f"Blender rendering frame {last_frame}/{total_frames}")
+                    except Exception:
+                        pass
+            if time.monotonic() - started > timeout:
+                proc.kill()
+                raise TimeoutError(f"{label} exceeded {timeout} seconds.")
+        code = proc.wait(timeout=30)
+    except Exception:
+        if proc.poll() is None:
+            proc.kill()
+        raise
+    if code != 0:
+        raise RuntimeError(f"{label} failed with exit code {code}. Review Railway deployment logs.")
+
+
 def _locate_blender_output(expected: Path, search_root: Path) -> Path | None:
     """Find Blender's MP4 if the installed Blender build appended an extension."""
     if expected.is_file() and expected.stat().st_size >= 1024:
@@ -223,7 +261,8 @@ def render_3d_movie(
             f"timeout={timeout}s",
             flush=True,
         )
-        _run(command, timeout, "Blender rendering")
+        total_frames = len(scenes) * safe_seconds * safe_fps
+        _run_blender_with_progress(command, timeout, "Blender rendering", total_frames, progress_callback)
 
         rendered_video = _locate_blender_output(silent_video, temp)
         if rendered_video is None:
@@ -255,6 +294,7 @@ def render_3d_movie(
 
         # -------- Narration (optional, failure tolerant) --------
         narration_files: list[Path] = []
+        _report(len(scenes), "Generating narration and dialogue")
         if narration_enabled:
             for index, item in enumerate(scenes, start=1):
                 narration = str(item.get("narration", "")).strip()
@@ -390,7 +430,7 @@ def render_3d_movie(
             str(output_path),
         ]
 
-        _report(len(scenes), "muxing audio/video")
+        _report(len(scenes), "Muxing audio, captions and final video")
         _run(cmd, 240, "Audio/video muxing")
 
     if not output_path.is_file() or output_path.stat().st_size < 1500:
