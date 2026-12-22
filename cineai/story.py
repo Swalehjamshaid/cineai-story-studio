@@ -56,8 +56,8 @@ def _fallback_story(
             "and visible physical action. Keep character appearance consistent."
         )
         narration = (
-            f"Scene {i + 1}. {idea_text}. The journey continues as the "
-            "protagonist faces the next moment with courage and determination."
+            f"In scene {i + 1}, {idea_text}. The protagonist takes action, "
+            "faces a new challenge, and moves the story closer to its conclusion."
         )
         action = (
             "The protagonist enters the scene, looks toward the main story "
@@ -177,68 +177,188 @@ def _build_system_prompt(
     )
 
 
+def _parse_json_object(raw: str) -> dict[str, Any]:
+    """Parse Groq JSON, allowing harmless Markdown fences or surrounding text."""
+    text = (raw or "").strip()
+    if not text:
+        raise ValueError("Groq returned an empty screenplay.")
+    text = re.sub(r"^\s*```(?:json)?\s*", "", text, flags=re.IGNORECASE)
+    text = re.sub(r"\s*```\s*$", "", text)
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError:
+        first, last = text.find("{"), text.rfind("}")
+        if first < 0 or last <= first:
+            raise ValueError("Groq response did not contain a JSON object.")
+        data = json.loads(text[first:last + 1])
+    if not isinstance(data, dict):
+        raise ValueError("Screenplay must be a JSON object.")
+    return data
+
+
+def _complete_screenplay(data: dict[str, Any], idea: str, count: int,
+                         style: str, audience: str, tone: str) -> dict[str, Any]:
+    """Repair recoverable missing fields; use a safe complete fallback for missing scenes."""
+    data = dict(data or {})
+    characters = data.get("characters")
+    if not isinstance(characters, list) or not characters:
+        characters = [{
+            "name": "The Protagonist",
+            "description": (
+                "A distinctive central character with consistent face, silhouette, "
+                "body shape, clothing, colors and recognizable accessories."
+            ),
+            "role": "protagonist",
+        }]
+    data["characters"] = characters
+    names = [
+        _clean_text(c.get("name")) for c in characters
+        if isinstance(c, dict) and _clean_text(c.get("name"))
+    ]
+    protagonist = names[0] if names else "The Protagonist"
+    scenes = data.get("scenes")
+
+    # Never pass zero/partial scenes to the renderer. Generate a complete fallback.
+    if not isinstance(scenes, list) or len(scenes) != count:
+        fallback = _fallback_story(idea, count, style, audience, tone)
+        fallback["title"] = _clean_text(data.get("title")) or fallback["title"]
+        fallback["logline"] = _clean_text(data.get("logline")) or fallback["logline"]
+        fallback["generation_mode"] = "offline_fallback_incomplete_groq"
+        return fallback
+
+    data["title"] = _clean_text(data.get("title")) or "A CineAI Original"
+    data["logline"] = _clean_text(data.get("logline")) or _clean_text(idea)[:240]
+    data["style"] = _clean_text(data.get("style")) or style
+    data["audience"] = _clean_text(data.get("audience")) or audience
+
+    allowed_names = {n.casefold() for n in names}
+    for i, scene in enumerate(scenes, 1):
+        if not isinstance(scene, dict):
+            scene = {}
+            scenes[i - 1] = scene
+        title = _clean_text(scene.get("title")) or f"Scene {i}"
+        action = _clean_text(scene.get("action")) or (
+            f"{protagonist} enters the scene, moves toward the story objective, "
+            "performs a clear physical action, and reacts to the result."
+        )
+        description = _clean_text(scene.get("description")) or (
+            f"{title}. {action} This event advances the story and leads to "
+            "the next development."
+        )
+        visual = _clean_text(scene.get("visual_prompt") or scene.get("visual")) or (
+            f"{style} cinematic composition showing {protagonist}: {action} "
+            "Show a clear location, foreground, layered background, lighting, "
+            "character expression, position and important props."
+        )
+        narration = _clean_text(scene.get("narration")) or (
+            f"In scene {i}, {action} This moment moves the story forward "
+            "and reveals the character's determination."
+        )
+        scene.update({
+            "title": title,
+            "description": description,
+            "visual_prompt": visual,
+            "visual": _clean_text(scene.get("visual")) or visual,
+            "narration": narration,
+            "action": action,
+            "camera": _clean_text(scene.get("camera")) or
+                      "Medium shot followed by a gentle cinematic tracking shot.",
+            "mood": _clean_text(scene.get("mood")) or tone.lower(),
+        })
+        present = scene.get("characters_present")
+        if not isinstance(present, list) or not present:
+            scene["characters_present"] = [protagonist]
+        else:
+            known = [n for n in present if _clean_text(n).casefold() in allowed_names]
+            scene["characters_present"] = known or [protagonist]
+        if not isinstance(scene.get("dialogue"), list):
+            scene["dialogue"] = []
+        if not isinstance(scene.get("props"), list):
+            scene["props"] = []
+    return data
+
+
 def generate_story(
     idea: str, count: int, style: str, audience: str, tone: str
 ) -> dict[str, Any]:
-    """Generate and validate a complete screenplay for CineAI."""
+    """Generate screenplay with one corrective retry and a validated offline fallback."""
     if not isinstance(idea, str) or len(idea.strip()) < 20:
         raise ValueError("Please provide a story idea of at least 20 characters.")
-
     count = int(count)
     if count < 2 or count > MAX_SCENES:
         raise ValueError(f"Scene count must be between 2 and {MAX_SCENES}.")
 
     if not settings.groq_api_key:
         result = _fallback_story(idea, count, style, audience, tone)
+        result["generation_mode"] = "offline_fallback_no_api_key"
         validate_story(result, count)
         return result
 
     try:
         from groq import Groq
-
         client = Groq(
             api_key=settings.groq_api_key,
             timeout=60,
             max_retries=2,
         )
-        response = client.chat.completions.create(
-            model=settings.groq_model,
-            temperature=0.65,
-            response_format={"type": "json_object"},
-            messages=[
-                {
-                    "role": "system",
-                    "content": _build_system_prompt(count, style, audience, tone),
-                },
-                {
-                    "role": "user",
-                    "content": (
-                        "Create the complete animated-film screenplay from this brief. "
-                        "Respect any language requirement included in the brief. "
-                        "All character names, descriptions, scene text, dialogue, "
-                        "visual directions and narration must use that requested language.\n\n"
-                        f"CREATIVE BRIEF:\n{idea}\n\n"
-                        f"EXACT SCENE COUNT: {count}"
-                    ),
-                },
-            ],
-        )
+        last_error: Exception | None = None
 
-        raw = response.choices[0].message.content
-        if not raw:
-            raise ValueError("Groq returned an empty screenplay.")
+        for attempt in range(2):
+            try:
+                correction = (
+                    "\nYour previous response was invalid. Return the entire corrected "
+                    "JSON object. It MUST contain exactly the requested number of "
+                    "non-empty scenes. Every scene MUST include title, description, "
+                    "visual_prompt, narration, action and camera."
+                    if attempt else ""
+                )
+                response = client.chat.completions.create(
+                    model=settings.groq_model,
+                    temperature=0.45 if attempt else 0.65,
+                    response_format={"type": "json_object"},
+                    messages=[
+                        {
+                            "role": "system",
+                            "content": _build_system_prompt(count, style, audience, tone),
+                        },
+                        {
+                            "role": "user",
+                            "content": (
+                                "Create a complete animated-film screenplay. Return "
+                                "ONLY a JSON object. Include a non-empty characters "
+                                f"array and EXACTLY {count} complete scenes. Every scene "
+                                "must have title, description, visual_prompt, narration, "
+                                "action and camera. Do not omit or leave fields empty. "
+                                "Use the language requested in the brief.\n\n"
+                                f"CREATIVE BRIEF:\n{idea}\n"
+                                f"EXACT SCENE COUNT: {count}{correction}"
+                            ),
+                        },
+                    ],
+                )
+                raw = response.choices[0].message.content
+                result = _parse_json_object(raw or "")
+                result = _complete_screenplay(result, idea, count, style, audience, tone)
+                validate_story(result, count)
+                if result.get("generation_mode") != "offline_fallback_incomplete_groq":
+                    result["generation_mode"] = "groq" if attempt == 0 else "groq_retry"
+                return result
+            except Exception as exc:
+                last_error = exc
 
-        result = json.loads(raw)
-        validate_story(result, count)
-        result["generation_mode"] = "groq"
-        return result
+        # Keep production usable even if Groq returns zero scenes or invalid JSON.
+        fallback = _fallback_story(idea, count, style, audience, tone)
+        fallback["generation_mode"] = "offline_fallback_after_groq_error"
+        fallback["generation_warning"] = str(last_error or "Groq screenplay generation failed")[:500]
+        validate_story(fallback, count)
+        return fallback
 
     except Exception as exc:
-        raise RuntimeError(
-            "Screenplay generation failed or returned an incomplete screenplay. "
-            "Check GROQ_API_KEY, GROQ_MODEL and the Railway deployment logs. "
-            f"Details: {exc}"
-        ) from exc
+        fallback = _fallback_story(idea, count, style, audience, tone)
+        fallback["generation_mode"] = "offline_fallback_after_groq_error"
+        fallback["generation_warning"] = str(exc)[:500]
+        validate_story(fallback, count)
+        return fallback
 
 
 def validate_story(data: dict[str, Any], expected_scenes: int) -> None:
