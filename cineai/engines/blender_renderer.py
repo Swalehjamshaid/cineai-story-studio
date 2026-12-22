@@ -34,14 +34,19 @@ def _find_executable(configured: str, label: str) -> str:
 
 
 def _verify_cycles_runtime(blender: str) -> None:
-    """Fail early with the exact binary/version/engine list before building a scene."""
+    """Enable the bundled Cycles add-on, then verify CPU rendering support."""
     expression = (
-        "import bpy; "
-        "engines={e.identifier for e in bpy.context.scene.render.bl_rna.properties['engine'].enum_items}; "
+        "import bpy, addon_utils; "
         "print('CINEAI_BLENDER_VERSION='+bpy.app.version_string); "
         "print('CINEAI_BLENDER_EXECUTABLE='+bpy.app.binary_path); "
+        "print('CINEAI_CYCLES_COMPILED='+str(bpy.app.build_options.cycles)); "
+        "assert bpy.app.build_options.cycles, 'Cycles was not compiled into this Blender build'; "
+        "addon_utils.enable('cycles', default_set=True, persistent=True); "
+        "import cycles; "
+        "engines={e.identifier for e in bpy.context.scene.render.bl_rna.properties['engine'].enum_items}; "
         "print('CINEAI_BLENDER_ENGINES='+','.join(sorted(engines))); "
-        "assert 'CYCLES' in engines, 'Cycles render engine is not present in this Blender build'; "
+        "print('CINEAI_CYCLES_MODULE='+str(getattr(cycles, '__file__', 'loaded'))); "
+        "assert 'CYCLES' in engines, 'Cycles add-on did not register the CYCLES engine'; "
         "bpy.context.scene.render.engine='CYCLES'; "
         "bpy.context.scene.cycles.device='CPU'; "
         "print('CINEAI_CYCLES_CPU_READY')"
@@ -53,13 +58,15 @@ def _verify_cycles_runtime(blender: str) -> None:
         )
     except subprocess.TimeoutExpired as exc:
         raise RuntimeError("Blender runtime preflight timed out after 120 seconds.") from exc
-    output = (result.stdout or "") + "\n" + (result.stderr or "")
+
+    output = (result.stdout or "") + "\\n" + (result.stderr or "")
     for line in output.splitlines():
         if "CINEAI_" in line:
             print(line, flush=True)
+
     if result.returncode != 0 or "CINEAI_CYCLES_CPU_READY" not in output:
         raise RuntimeError(
-            "The configured Blender executable does not provide a working Cycles CPU engine. "
+            "The configured Blender executable could not initialize the Cycles CPU engine. "
             f"Executable: {blender}. Runtime output: {output[-5000:]}"
         )
 
@@ -285,7 +292,7 @@ def render_3d_movie(
 
         _report(0, "starting Blender")
         command = [
-            blender, "--background", "--factory-startup",
+            blender, "--background",
             "--threads", str(cpu_threads),
             "--python", str(SCENE_SCRIPT), "--",
             str(story_file), str(silent_video),
