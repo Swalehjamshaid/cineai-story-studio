@@ -225,12 +225,12 @@ def render_3d_movie(
     bundled_blender = Path("/opt/blender/blender")
     configured_blender = str(bundled_blender) if bundled_blender.is_file() else os.getenv("BLENDER_PATH", BLENDER_PATH)
     blender = _find_executable(configured_blender, "Blender")
-    if os.getenv("CINEAI_SKIP_RENDER_PREFLIGHT", "0").lower() not in {"1", "true", "yes"}:
+    if os.getenv("CINEAI_SKIP_RENDER_PREFLIGHT", "1").lower() not in {"1", "true", "yes"}:
         _verify_cycles_runtime(blender)
     else:
         print("[CineAI] Skipping per-job Cycles preflight; deployment health check is responsible.", flush=True)
     ffmpeg = _find_executable(os.getenv("FFMPEG_PATH", "ffmpeg"), "FFmpeg")
-    cpu_threads = max(1, min(int(threads or os.getenv("CINEAI_RENDER_THREADS", "8")), 16))
+    cpu_threads = max(1, min(int(threads or os.getenv("CINEAI_RENDER_THREADS", "4")), os.cpu_count() or 2, 8))
     safe_fps = max(8, min(int(fps), 24))
     safe_seconds = max(2, min(int(scene_seconds), 12))
     validate_video_duration(len(scenes) * safe_seconds)
@@ -356,7 +356,7 @@ def render_3d_movie(
                 # all dialogue from bunching at the start of the film.
                 _run([
                     ffmpeg, "-y", "-i", str(raw_voice),
-                    "-af", f"loudnorm=I=-16:TP=-1.5:LRA=11,apad,atrim=0:{safe_seconds}",
+                    "-af", f"apad,atrim=0:{safe_seconds}",
                     "-ar", "44100", "-ac", "2", "-c:a", "pcm_s16le", str(aligned_voice),
                 ], 120, f"Align narration scene {index}")
             else:
@@ -443,7 +443,7 @@ def render_3d_movie(
         cmd += [
             "-map", f"{audio_input_index}:a:0",
             "-c:v", "libx264",
-            "-preset", "veryfast",
+            "-preset", os.getenv("CINEAI_FFMPEG_PRESET", "ultrafast"),
             "-pix_fmt", "yuv420p",
             "-c:a", "aac",
             "-b:a", "128k",
