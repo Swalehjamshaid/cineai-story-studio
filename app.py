@@ -198,16 +198,16 @@ with st.sidebar:
     blender_resolution = st.selectbox(
         "Resolution",
         ["640 × 360 (Fast Preview)", "1280 × 720 (HD)", "1920 × 1080 (Full HD)"],
-        index=1,
-        help="720p HD is the cinematic target. A three-minute CPU render can take hours; test a short sequence first.",
+        index=0,
+        help="Start with 640×360 for CPU previews; use HD after benchmarking.",
     )
     blender_fps = st.selectbox(
         "Frames per second",
         [6, 8, 12, 15, 24],
-        index=4,
-        help="24 FPS is the cinematic target. Lower frame rates reduce CPU render time.",
+        index=2,
+        help="12 FPS is the recommended CPU preview; use 24 FPS after benchmarking.",
     )
-    render_threads = st.selectbox("CPU render threads", [1, 2, 3, 4], index=1)
+    render_threads = st.selectbox("CPU render threads", [1, 2, 3, 4, 6], index=3)
     ltx_profile = st.selectbox(
         "AI video quality profile",
         ["13B Dev — Highest Quality", "13B Distilled — Balanced", "2B Distilled — Faster"],
@@ -553,7 +553,7 @@ if story:
                         render_3d_movie(story=story, output_path=output,
                                         scene_seconds=int(cfg.get("scene_seconds", 3)),
                                         fps=int(cfg.get("blender_fps", 24)), width=width, height=height,
-                                        threads=int(cfg.get("render_threads", 2)), language=selected_language,
+                                        threads=int(cfg.get("render_threads", 4)), language=selected_language,
                                         progress_callback=cpu_blender_progress)
                     else:
                         render_movie(story, output, int(cfg.get("scene_seconds", 3)),
