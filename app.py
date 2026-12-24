@@ -1,3 +1,4 @@
+"""FILE: app.py | CineAI Story Studio application entry point."""
 from __future__ import annotations
 
 import tempfile
@@ -149,7 +150,10 @@ with st.sidebar:
     blender_configured = Path("/opt/blender/blender").is_file() or (
         shutil.which(os.getenv("BLENDER_PATH", "")) is not None
     )
-    engine_options = ["Professional 3D Film (Cycles CPU)", "Character Animation (CPU)", "Fast Cinematic (CPU)", "Illustrated Movie"]
+    # CPU-only Railway deployments should default to the FFmpeg-based fast path.
+    # Keep Blender Cycles available as an explicit quality option; prefer the
+    # dedicated Blender GPU worker automatically when its credentials exist.
+    engine_options = ["Fast Cinematic (CPU)", "Illustrated Movie", "Character Animation (CPU)", "Professional 3D Film (Cycles CPU)"]
     if os.getenv("CINEAI_BLENDER_GPU_URL") and os.getenv("CINEAI_BLENDER_GPU_TOKEN"):
         engine_options.insert(0, "Blender GPU (Cycles OptiX/CUDA)")
     if os.getenv("CINEAI_LTX_WORKER_URL") and os.getenv("CINEAI_LTX_TOKEN"):
@@ -198,14 +202,14 @@ with st.sidebar:
     blender_resolution = st.selectbox(
         "Resolution",
         ["640 × 360 (Fast Preview)", "1280 × 720 (HD)", "1920 × 1080 (Full HD)"],
-        index=1,
-        help="720p HD is the cinematic target. A three-minute CPU render can take hours; test a short sequence first.",
+        index=0,
+        help="640×360 is the fast CPU preview setting. Use HD/Full HD for a configured GPU production worker.",
     )
     blender_fps = st.selectbox(
         "Frames per second",
         [6, 8, 12, 15, 24],
-        index=4,
-        help="24 FPS is the cinematic target. Lower frame rates reduce CPU render time.",
+        index=1,
+        help="8 FPS is the fast CPU preview setting. Higher frame rates increase rendering time.",
     )
     render_threads = st.selectbox("CPU render threads", [1, 2, 3, 4], index=1)
     ltx_profile = st.selectbox(
@@ -214,7 +218,7 @@ with st.sidebar:
         index=0,
         help="13B Dev is the quality-first profile and needs substantial NVIDIA GPU memory. Distilled profiles trade some quality for speed and lower memory use.",
     )
-    st.caption("Maximum 10 seconds per video. Railway hosts CineAI + PostgreSQL; professional Blender GPU rendering runs on a separate NVIDIA worker.")
+    st.caption("CPU deployments default to Fast Cinematic (FFmpeg). For full-quality Blender Cycles production, configure a separate NVIDIA GPU worker.")
 
     st.divider()
     st.markdown("**Audio production**")
@@ -487,7 +491,7 @@ if story:
                 import uuid
                 output = export_root / f"cineai_{uuid.uuid4().hex}.mp4"
 
-                with st.spinner("Rendering your short video (maximum 10 seconds)..."):
+                with st.spinner("Rendering your video..."):
                     if "setup required" in selected_engine:
                         raise RuntimeError("Selected video engine is not configured. Set the required Railway variables and verify connectivity first.")
 
