@@ -158,9 +158,16 @@ with st.sidebar:
         engine_options.insert(1 if engine_options and engine_options[0].startswith("LTX-Video") else 0, "Wan 2.1 Cinematic (NVIDIA GPU)")
     if blender_configured:
         engine_options.append("Blender 3D Movie")
+    # Prefer the dedicated Blender GPU worker when configured. Other engines
+    # remain selectable, but a configured GPU worker should not be hidden behind
+    # an unrelated default engine.
+    default_engine_index = (
+        engine_options.index("Blender GPU (Cycles OptiX/CUDA)")
+        if "Blender GPU (Cycles OptiX/CUDA)" in engine_options else 0
+    )
     production_engine = st.selectbox(
-        "Production engine", engine_options, index=0,
-        help="Blender GPU uses the separate NVIDIA Cycles worker for professional 3D rendering. Other GPU engines are optional."
+        "Production engine", engine_options, index=default_engine_index,
+        help="Blender GPU uses the separate NVIDIA Cycles worker. It is selected by default when its URL and token are configured."
     )
 
     visual_style = st.selectbox(
@@ -228,14 +235,14 @@ with st.sidebar:
         unsafe_allow_html=True,
     )
     st.divider()
-    st.caption("CPU-friendly • Open-source production tools")
+    st.caption("GPU-accelerated rendering when an NVIDIA worker is configured • Open-source production tools")
 
     st.divider()
     st.markdown("**Open-source toolchain status**")
     tool_rows = [
         ("LTX-Video GPU worker", bool(os.getenv("CINEAI_LTX_WORKER_URL") and os.getenv("CINEAI_LTX_TOKEN")), "Official LTX-Video 13B/2B inference on separate NVIDIA GPU service"),
         ("Wan 2.1 GPU worker", bool(os.getenv("CINEAI_GPU_WORKER_URL") and os.getenv("CINEAI_GPU_TOKEN")), "Optional alternate NVIDIA GPU service"),
-        ("Blender 3D", Path("/opt/blender/blender").is_file() or shutil.which(os.getenv("BLENDER_PATH", "")) is not None, "Bundled Blender 5.2.5 + Cycles CPU"),
+        ("Blender 3D", Path("/opt/blender/blender").is_file() or shutil.which(os.getenv("BLENDER_PATH", "")) is not None, "Bundled Blender; GPU acceleration requires the separate NVIDIA worker"),
         ("FFmpeg", shutil.which(os.getenv("FFMPEG_PATH", "ffmpeg")) is not None, "Video/audio assembly"),
         ("FFprobe", shutil.which(os.getenv("FFPROBE_PATH", "ffprobe")) is not None, "Output validation"),
         ("Piper TTS", shutil.which(os.getenv("PIPER_PATH", "piper")) is not None, "Local neural voice; model also required"),
@@ -418,7 +425,7 @@ if story:
     selected_language_name = cfg.get("language_name", selected_language)
 
     if selected_engine == "Blender GPU (Cycles OptiX/CUDA)":
-        st.info("Professional Blender Cycles rendering on a separate NVIDIA GPU worker. Final resolution, frame rate, lighting and samples are retained; the GPU changes the render device, not the scene design.")
+        st.info("Professional Blender Cycles rendering on a separate NVIDIA GPU worker. The app requests 16 samples by default (configurable with CINEAI_CYCLES_SAMPLES), while retaining resolution and frame rate. Actual GPU acceleration depends on the worker's Blender Cycles device configuration.")
     elif selected_engine == "Wan 2.1 Cinematic (NVIDIA GPU)":
         st.info("Wan 2.1 generates photorealistic AI video on your separate NVIDIA GPU worker. Railway remains responsible for the studio and PostgreSQL. Each video is limited to 3–10 seconds.")
     elif "setup required" in selected_engine:
@@ -485,6 +492,11 @@ if story:
                         raise RuntimeError("Selected video engine is not configured. Set the required Railway variables and verify connectivity first.")
 
                     if selected_engine == "Blender GPU (Cycles OptiX/CUDA)":
+                        if not os.getenv("CINEAI_BLENDER_GPU_URL") or not os.getenv("CINEAI_BLENDER_GPU_TOKEN"):
+                            raise RuntimeError(
+                                "Blender GPU mode requires CINEAI_BLENDER_GPU_URL and "
+                                "CINEAI_BLENDER_GPU_TOKEN in the Railway app Variables."
+                            )
                         from cineai.engines.blender_gpu_worker_client import render_on_blender_gpu_worker
                         resolution_choice = cfg.get("blender_resolution", "1280 × 720 (HD)")
                         width, height = (1920, 1080) if "1920" in resolution_choice else ((1280, 720) if "1280" in resolution_choice else (640, 360))
@@ -500,7 +512,7 @@ if story:
                             story=story, output_path=output, target_seconds=target_seconds,
                             scene_seconds=int(cfg.get("scene_seconds", 3)),
                             fps=int(cfg.get("blender_fps", 24)), width=width, height=height,
-                            samples=int(os.getenv("CINEAI_CYCLES_SAMPLES", "4")),
+                            samples=max(2, min(64, int(os.getenv("CINEAI_CYCLES_SAMPLES", "16")))),
                             language=selected_language, progress_callback=gpu_blender_progress,
                         )
 
