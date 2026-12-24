@@ -701,14 +701,14 @@ def main():
 
     bpy.ops.object.select_all(action="SELECT")
     bpy.ops.object.delete(use_global=False)
-    requested_samples = max(16, min(64, int(os.getenv("CINEAI_CYCLES_SAMPLES", "16"))))
+    requested_samples = max(1, min(64, int(os.getenv("CINEAI_CYCLES_SAMPLES", "8"))))
     scene.cycles.samples = requested_samples
 
     # Adaptive sampling concentrates work in noisy areas without lowering
     # resolution, frame rate, or scene detail.
     try:
         scene.cycles.use_adaptive_sampling = True
-        scene.cycles.adaptive_threshold = 0.01
+        scene.cycles.adaptive_threshold = float(os.getenv("CINEAI_ADAPTIVE_THRESHOLD", "0.03"))
         if hasattr(scene.cycles, "adaptive_min_samples"):
             scene.cycles.adaptive_min_samples = min(16, requested_samples)
     except Exception as exc:
@@ -740,8 +740,8 @@ def main():
     scene.render.fps = fps
     scene.render.image_settings.color_mode = "RGB"
     scene.render.threads_mode = "FIXED"
-    scene.render.threads = max(1, min(int(os.getenv("CINEAI_RENDER_THREADS", "8")), os.cpu_count() or 2, 16))
-    # CPU threads accelerate scene preparation while Cycles samples run on the GPU.
+    scene.render.threads = max(1, min(int(os.getenv("CINEAI_RENDER_THREADS", "4")), os.cpu_count() or 2, 8))
+    # Fixed thread count is used by Cycles CPU rendering and Blender scene preparation.
 
     scene.view_settings.view_transform = "Standard"
     try:
