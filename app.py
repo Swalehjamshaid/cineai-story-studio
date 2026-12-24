@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import tempfile
+import base64
 from contextlib import nullcontext
 import shutil
 import os
@@ -615,17 +616,33 @@ if video:
     st.subheader("Your film is ready")
     st.caption(
         f"Production engine: "
-        f"{st.session_state.get('cineai_video_engine', 'Blender 3D Movie')}"
+        f"{st.session_state.get('cineai_video_engine', 'CineAI')}"
     )
-    st.video(video)
-    st.download_button(
-        "⬇  Download MP4",
-        video,
-        file_name="cineai_movie.mp4",
-        mime="video/mp4",
-        type="primary",
+
+    # Use a self-contained data URL for preview/download. This avoids relying
+    # on Streamlit's temporary media-file URL, which can return an HTML 404
+    # after a rerun or when Railway routes a request to another replica.
+    video_b64 = base64.b64encode(video).decode("ascii")
+    video_data_url = f"data:video/mp4;base64,{video_b64}"
+    st.components.v1.html(
+        f"""
+        <video controls playsinline preload="metadata"
+               style="width:100%;max-height:520px;background:#080a12;border-radius:12px">
+          <source src="{video_data_url}" type="video/mp4">
+          Your browser does not support MP4 playback.
+        </video>
+        """,
+        height=540,
+        scrolling=False,
     )
-    st.caption(f"{len(video) / 1024 / 1024:.1f} MB · MP4")
+    st.markdown(
+        f'<a download="cineai_movie.mp4" href="{video_data_url}" '
+        'style="display:inline-block;background:#ef4444;color:white;'
+        'padding:12px 18px;border-radius:10px;text-decoration:none;'
+        'font-weight:700">⬇ Download MP4</a>',
+        unsafe_allow_html=True,
+    )
+    st.caption(f"{len(video) / 1024 / 1024:.2f} MB · MP4")
     if st.session_state.get("cineai_job_id"):
         st.caption(
             f"Production reference: {st.session_state['cineai_job_id']}"
