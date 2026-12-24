@@ -11,13 +11,15 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     BLENDER_PATH=/opt/blender/blender \
     CINEAI_BLENDER_EXECUTABLE=/opt/blender/blender \
     CINEAI_RENDER_ENGINE=cycles_cpu \
+    CINEAI_SKIP_RENDER_PREFLIGHT=1 \
+    CINEAI_FFMPEG_PRESET=ultrafast \
     CINEAI_CYCLES_AVAILABLE=required \
     CINEAI_EXPECTED_BLENDER_VERSION=5.2.5 \
-    CINEAI_CYCLES_SAMPLES=4 \
+    CINEAI_CYCLES_SAMPLES=8 \
     CINEAI_WIDTH=640 \
     CINEAI_HEIGHT=360 \
     CINEAI_FPS=8 \
-    CINEAI_RENDER_THREADS=2 \
+    CINEAI_RENDER_THREADS=4 \
     BLENDER_USER_CONFIG=/home/cineai/.config/blender \
     BLENDER_USER_SCRIPTS=/home/cineai/.config/blender/scripts \
     PATH=/usr/local/bin:/usr/local/sbin:/usr/sbin:/usr/bin:/sbin:/bin
@@ -110,5 +112,5 @@ RUN /opt/blender/blender --background --factory-startup \
 
 EXPOSE 8080
 
-# Blender's real Cycles CPU acceptance test runs immediately before each movie.
+# Blender Cycles CPU acceptance test runs during image build; duplicate per-job preflight is disabled.
 CMD ["sh", "-c", "exec python -m streamlit run /app/app.py --server.address=0.0.0.0 --server.port=${PORT:-8080} --server.headless=true"]
