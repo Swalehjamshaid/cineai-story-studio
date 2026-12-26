@@ -114,11 +114,18 @@ def language_instruction(language_name: str) -> str:
 # ---------------------------------------------------------------------------
 db_ready = False
 db_error = None
+db_check_time = None
+
 try:
+    # init_db() alone may only create/check the schema. Perform a real read
+    # through the same database layer used by the production-history panel.
     init_db()
+    list_completed_jobs(1)
     db_ready = True
+    db_check_time = time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime())
 except Exception as exc:
-    db_error = str(exc)
+    db_error = f"{type(exc).__name__}: {exc}"
+    db_ready = False
 
 
 # ---------------------------------------------------------------------------
@@ -261,11 +268,18 @@ with st.sidebar:
     st.caption("Green = executable/configuration detected, not proof of a successful render. GPU video models require compatible hardware and model files.")
 
     if db_ready:
-        st.success("Database connected")
+        st.success("PostgreSQL read check successful")
+        if db_check_time:
+            st.caption(f"Last checked: {db_check_time}")
     else:
-        st.warning("Database unavailable. Check Railway DATABASE_URL and PostgreSQL status.")
+        st.error("PostgreSQL is not verified. CineAI can still render, but job history may not save.")
         if db_error:
-            st.caption(db_error[:500])
+            st.code(db_error[:1200])
+        st.caption(
+            "Check that the Railway app service has DATABASE_URL referencing the "
+            "PostgreSQL service, then redeploy. A successful app startup is not "
+            "proof that database reads and writes work."
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -446,7 +460,7 @@ if story:
     elif selected_engine in ("3D Cartoon Film (Blender + Python)", "Blender 3D Movie", "Professional 3D Film (Cycles CPU)"):
         st.info(
             "Blender renders stylized 3D cartoon scenes using Python-generated characters, materials, lighting, animation and Cycles CPU. Configure the separate Blender NVIDIA GPU worker for OptiX/CUDA production rendering. "
-            "Completed MP4 files are saved under CINEAI_EXPORT_DIR on the Railway Volume. "
+            "Completed MP4 files are written under CINEAI_EXPORT_DIR; persistence across deployments requires a Railway Volume. "
             "For stronger neural narration, configure a self-hosted KokoroTTS endpoint or a local Piper voice model. "
             "eSpeak NG is retained only as a last-resort fallback."
         )
@@ -479,9 +493,10 @@ if story:
             timing_cols[1].metric("Elapsed", "0 sec")
             timing_cols[2].metric("Estimated remaining", "Calculating…")
             output = None
+            target_seconds = int(cfg.get("target_seconds", 5))
             try:
                 from cineai.duration import validate_video_duration
-                target_seconds = validate_video_duration(int(cfg.get("target_seconds", 5)))
+                target_seconds = validate_video_duration(target_seconds)
                 export_root = Path(os.getenv("CINEAI_EXPORT_DIR", "/data/exports"))
                 export_root.mkdir(parents=True, exist_ok=True)
                 import uuid
@@ -568,24 +583,63 @@ if story:
                 timing_cols[2].metric("Estimated remaining", "0 sec")
                 status_line.success("All production stages completed and MP4 verified.")
 
+                # Keep the rendered MP4 available even if PostgreSQL writes fail.
+                # A failed DB insert must never make a successful render look lost.
                 job_id = None
+                db_save_error = None
                 if db_ready:
-                    job_id = save_job(story.get("title", "Untitled CineAI Film"), "completed",
-                                      len(video), None, str(output), selected_engine, target_seconds)
+                    try:
+                        job_id = save_job(
+                            story.get("title", "Untitled CineAI Film"),
+                            "completed",
+                            len(video),
+                            None,
+                            str(output),
+                            selected_engine,
+                            target_seconds,
+                        )
+                    except Exception as db_exc:
+                        db_save_error = f"{type(db_exc).__name__}: {db_exc}"
+
                 st.session_state["cineai_video"] = video
                 st.session_state["cineai_job_id"] = job_id
                 st.session_state["cineai_video_path"] = str(output)
                 st.session_state["cineai_video_engine"] = selected_engine
-                st.success("Your film has been rendered and saved to persistent export storage.")
+
+                if job_id is not None:
+                    st.success(f"Your film is rendered and its database record was saved (Job #{job_id}).")
+                elif db_save_error:
+                    st.warning(
+                        "The MP4 rendered successfully, but PostgreSQL could not save its job record. "
+                        "The video is available below; see the database error."
+                    )
+                    st.code(db_save_error[:1200])
+                else:
+                    st.warning(
+                        "The MP4 rendered successfully, but PostgreSQL was unavailable, "
+                        "so this job was not recorded in production history."
+                    )
             except Exception as exc:
                 progress.empty()
+                db_save_error = None
                 if db_ready:
                     try:
-                        save_job(story.get("title", "Untitled CineAI Film"), "failed", 0,
-                                 str(exc)[:1500], None, selected_engine, target_seconds)
-                    except Exception:
-                        pass
+                        save_job(
+                            story.get("title", "Untitled CineAI Film"),
+                            "failed",
+                            0,
+                            str(exc)[:1500],
+                            None,
+                            selected_engine,
+                            target_seconds,
+                        )
+                    except Exception as db_exc:
+                        db_save_error = f"{type(db_exc).__name__}: {db_exc}"
+
                 st.error(f"Movie rendering failed: {exc}")
+                if db_save_error:
+                    st.warning("The failure details could not be written to PostgreSQL.")
+                    st.code(db_save_error[:1200])
 
 
 # ---------------------------------------------------------------------------
