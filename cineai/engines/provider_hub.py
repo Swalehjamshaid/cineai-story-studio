@@ -24,19 +24,46 @@ def _json_env(name: str, default: Any) -> Any:
 
 def _request(url: str, token: str = "", method: str = "GET", payload: dict | None = None,
              timeout: int = 60) -> tuple[bytes, str]:
+    """Make a provider request, retrying transient GET connectivity/DNS failures.
+
+    Quick Tunnel hostnames can take a short time to resolve after startup. Only
+    idempotent GET requests are retried; POST job submissions are never replayed.
+    """
     headers = {"Accept": "application/json, video/mp4, application/octet-stream"}
-    if token: headers["Authorization"] = f"Bearer {token}"
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
     data = json.dumps(payload, ensure_ascii=False).encode() if payload is not None else None
-    if data is not None: headers["Content-Type"] = "application/json"
+    if data is not None:
+        headers["Content-Type"] = "application/json"
+
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as response:
-            return response.read(), response.headers.get("Content-Type", "")
-    except urllib.error.HTTPError as exc:
-        detail = exc.read().decode("utf-8", "replace")[:1200]
-        raise RuntimeError(f"HTTP {exc.code} from provider: {detail}") from exc
-    except Exception as exc:
-        raise RuntimeError(f"Provider connection failed ({type(exc).__name__}): {exc}") from exc
+    retries = max(0, min(12, int(os.getenv("CINEAI_PROVIDER_CONNECT_RETRIES", "8"))))
+    last_error: Exception | None = None
+
+    for attempt in range(retries + 1):
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as response:
+                return response.read(), response.headers.get("Content-Type", "")
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode("utf-8", "replace")[:1200]
+            raise RuntimeError(f"HTTP {exc.code} from provider: {detail}") from exc
+        except Exception as exc:
+            last_error = exc
+            # Retrying a POST could create duplicate remote jobs. Restrict
+            # retries to GET health/status/download requests.
+            if method.upper() != "GET" or attempt >= retries:
+                break
+            delay = min(10, 1.5 * (2 ** attempt))
+            log.warning(
+                "[ProviderHub] GET connection attempt %d/%d failed for %s: %s; retrying in %.1fs",
+                attempt + 1, retries + 1, url, exc, delay
+            )
+            time.sleep(delay)
+
+    raise RuntimeError(
+        f"Provider connection failed after {retries + 1 if method.upper() == 'GET' else 1} "
+        f"attempt(s) ({type(last_error).__name__}): {last_error}"
+    ) from last_error
 
 
 def _v1_render(worker: dict, story: dict, output_path: str | Path, seconds: int,
