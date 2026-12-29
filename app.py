@@ -11,7 +11,7 @@ from typing import Any
 import streamlit as st
 
 from cineai.config import settings
-from cineai.database import init_db, save_job, list_completed_jobs, get_job
+from cineai.database import init_db, save_job, list_completed_jobs, get_job, get_engine
 from cineai.story import generate_story, validate_story
 from cineai.engines.renderer import render_movie
 
@@ -667,60 +667,73 @@ if story:
 
 
 # ---------------------------------------------------------------------------
-# Deepnote remote job status — live PostgreSQL polling every second
+# Deepnote remote job status + retrieve MP4 bytes from Railway PostgreSQL
 # ---------------------------------------------------------------------------
-colab_job_id = st.session_state.get("cineai_colab_job_id")
+def load_remote_movie(job_id: int):
+    """Fetch the verified MP4 binary stored by the Deepnote worker."""
+    from sqlalchemy import text
+    with get_engine().connect() as conn:
+        row = conn.execute(text("""
+            SELECT f.filename, f.mime_type, f.file_size_bytes, f.sha256,
+                   f.video_data, j.status, j.output_video
+            FROM cineai_movie_files AS f
+            JOIN cineai_colab_jobs AS j ON j.id = f.job_id
+            WHERE f.job_id = :job_id AND j.status = 'completed'
+        """), {"job_id": int(job_id)}).mappings().first()
+    if not row:
+        return None
+    data = row["video_data"]
+    if data is None or len(data) < 1024:
+        return None
+    # Verify the stored bytes against the worker's SHA-256 before serving them.
+    import hashlib
+    if hashlib.sha256(data).hexdigest() != row["sha256"]:
+        raise RuntimeError("Stored MP4 checksum does not match the worker's verified checksum.")
+    return {"data": data, "filename": row["filename"],
+            "mime_type": row["mime_type"] or "video/mp4",
+            "size": int(row["file_size_bytes"])}
 
+
+colab_job_id = st.session_state.get("cineai_colab_job_id")
 if colab_job_id and db_ready:
     try:
         from cineai.database import get_colab_job
-
-        @st.fragment(run_every="1s")
-        def _cineai_live_remote_job_status(job_id: int):
-            """Refresh only this status panel; never rerun movie submission."""
-            remote_job = get_colab_job(int(job_id))
-            if not remote_job:
-                st.warning(f"Job #{job_id} was not found in Railway PostgreSQL.")
-                return
-
-            status = str(remote_job.get("status") or "unknown").lower()
-            progress = max(0, min(100, int(remote_job.get("progress") or 0)))
-            completed = int(remote_job.get("completed_scenes") or 0)
-            total = int(remote_job.get("total_scenes") or 0)
-
+        remote_job = get_colab_job(int(colab_job_id))
+        if remote_job:
             st.markdown("### Deepnote movie generation status")
-            st.write(f"Job #{remote_job['id']} · Status: **{status.upper()}** · Progress: **{progress}%**")
-            st.progress(progress, text=f"{progress}% completed")
-
-            m1, m2, m3 = st.columns(3)
-            m1.metric("Scenes completed", f"{completed} / {total}" if total else f"{completed} / —")
-            m2.metric("Worker status", "Processing" if status == "processing" else status.title())
-            m3.metric("Job ID", str(remote_job["id"]))
-
-            if status == "queued":
-                st.info("Your request is saved in Railway and is waiting for the Deepnote worker to claim it.")
-            elif status == "processing":
-                st.success("Deepnote has claimed this job. Progress is refreshed automatically every second from Railway PostgreSQL.")
-            elif status == "completed":
-                st.success("Movie generation completed. Check that the MP4 is available in your movie library.")
-            elif status == "failed":
-                st.error("Movie generation failed. Review the worker error below before retrying.")
-
+            st.write(f"Job #{remote_job['id']} · Status: **{remote_job['status']}** · Progress: **{remote_job.get('progress', 0)}%**")
+            total = int(remote_job.get("total_scenes") or 0)
+            done = int(remote_job.get("completed_scenes") or 0)
+            if total:
+                st.progress(min(100, max(0, int(remote_job.get("progress") or 0))),
+                            text=f"Scenes completed: {done}/{total}")
             if remote_job.get("error"):
-                st.error(str(remote_job["error"]))
-            if remote_job.get("output_video"):
-                st.caption("Railway output reference:")
-                st.code(str(remote_job["output_video"]), language=None)
-            if remote_job.get("output_audio"):
-                st.caption("Audio output reference:")
-                st.code(str(remote_job["output_audio"]), language=None)
-
-            st.caption("Live status is read from Railway PostgreSQL. The worker must write progress updates for the percentage and scene count to advance.")
-
-        _cineai_live_remote_job_status(int(colab_job_id))
-
+                st.error(remote_job["error"])
+            if remote_job.get("status") == "completed":
+                try:
+                    movie = load_remote_movie(int(colab_job_id))
+                    if movie:
+                        st.success("Your movie is ready. MP4 retrieved and checksum verified from Railway PostgreSQL.")
+                        st.video(movie["data"])
+                        st.download_button(
+                            "⬇ Download completed MP4",
+                            data=movie["data"],
+                            file_name=movie["filename"] or f"cineai_{colab_job_id}.mp4",
+                            mime="video/mp4",
+                            type="primary",
+                            key=f"remote_movie_download_{colab_job_id}",
+                        )
+                        st.caption(f"{movie['size'] / 1024 / 1024:.2f} MB · SHA-256 verified · Railway PostgreSQL")
+                    else:
+                        st.warning("Job is marked completed, but no MP4 row was found in cineai_movie_files. Check the worker upload/verification logs.")
+                except Exception as movie_exc:
+                    st.error(f"Could not retrieve the completed MP4 from Railway: {type(movie_exc).__name__}: {movie_exc}")
+            elif remote_job.get("output_video"):
+                st.caption("Worker output reference: " + str(remote_job["output_video"]))
+            if st.button("Refresh Deepnote job status", key="refresh_deepnote_job"):
+                st.rerun()
     except Exception as remote_status_exc:
-        st.warning(f"Could not read live Deepnote job status: {type(remote_status_exc).__name__}: {remote_status_exc}")
+        st.warning(f"Could not read Deepnote job status: {remote_status_exc}")
 
 
 # ---------------------------------------------------------------------------
@@ -763,7 +776,38 @@ if video:
         )
 
 if db_ready:
-    with st.expander("📚 Previous productions — download without rendering again", expanded=False):
+    with st.expander("🎬 Completed Deepnote movies — play or download again", expanded=False):
+        try:
+            from sqlalchemy import text
+            with get_engine().connect() as conn:
+                remote_history = conn.execute(text("""
+                    SELECT j.id, j.prompt, j.duration_seconds, j.language,
+                           f.filename, f.file_size_bytes
+                    FROM cineai_colab_jobs j
+                    JOIN cineai_movie_files f ON f.job_id = j.id
+                    WHERE j.status = 'completed'
+                    ORDER BY j.completed_at DESC NULLS LAST, j.id DESC
+                    LIMIT 30
+                """)).mappings().all()
+            if not remote_history:
+                st.caption("No verified Deepnote movies are stored yet.")
+            for item in remote_history:
+                try:
+                    import json
+                    payload = json.loads(item["prompt"]) if isinstance(item["prompt"], str) else (item["prompt"] or {})
+                except Exception:
+                    payload = {}
+                title = payload.get("title") or f"CineAI Movie #{item['id']}"
+                c1, c2 = st.columns([3, 1])
+                c1.markdown(f"**{title}**")
+                c1.caption(f"Job #{item['id']} · {item['duration_seconds']} sec · {item['language']} · {int(item['file_size_bytes']) / 1024 / 1024:.2f} MB")
+                if c2.button("Load movie", key=f"load_remote_{item['id']}"):
+                    st.session_state["cineai_colab_job_id"] = int(item["id"])
+                    st.rerun()
+        except Exception as remote_history_error:
+            st.warning(f"Deepnote movie history unavailable: {remote_history_error}")
+
+    with st.expander("📚 Previous local productions — download without rendering again", expanded=False):
         try:
             recent_jobs = list_completed_jobs(30)
             if not recent_jobs:
