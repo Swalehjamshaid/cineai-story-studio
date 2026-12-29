@@ -97,6 +97,7 @@ def init_db() -> None:
                 language VARCHAR(16) NOT NULL DEFAULT 'en',
                 voice VARCHAR(120) NOT NULL DEFAULT 'en-US-AriaNeural',
                 aspect_ratio VARCHAR(16) NOT NULL DEFAULT '16:9',
+                story_fingerprint VARCHAR(64),
                 status VARCHAR(24) NOT NULL DEFAULT 'queued',
                 progress INTEGER NOT NULL DEFAULT 0,
                 total_scenes INTEGER NOT NULL DEFAULT 0,
@@ -120,6 +121,7 @@ def init_db() -> None:
             "ALTER TABLE cineai_colab_jobs ADD COLUMN IF NOT EXISTS language VARCHAR(16) NOT NULL DEFAULT 'en'",
             "ALTER TABLE cineai_colab_jobs ADD COLUMN IF NOT EXISTS voice VARCHAR(120) NOT NULL DEFAULT 'en-US-AriaNeural'",
             "ALTER TABLE cineai_colab_jobs ADD COLUMN IF NOT EXISTS aspect_ratio VARCHAR(16) NOT NULL DEFAULT '16:9'",
+            "ALTER TABLE cineai_colab_jobs ADD COLUMN IF NOT EXISTS story_fingerprint VARCHAR(64)",
             "ALTER TABLE cineai_colab_jobs ADD COLUMN IF NOT EXISTS status VARCHAR(24) NOT NULL DEFAULT 'queued'",
             "ALTER TABLE cineai_colab_jobs ADD COLUMN IF NOT EXISTS progress INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE cineai_colab_jobs ADD COLUMN IF NOT EXISTS total_scenes INTEGER NOT NULL DEFAULT 0",
@@ -205,6 +207,8 @@ def enqueue_colab_job(
 ) -> int:
     """Insert one remote-worker job into the additive Railway queue; preserve existing records."""
     import json
+    import hashlib
+    import re
     from sqlalchemy import text
     allowed_durations = {5, 20, 30, 60, 120, 180}
     duration_seconds = int(duration_seconds)
@@ -223,21 +227,100 @@ def enqueue_colab_job(
     }
     language_key = str(language or "en").lower().split("-")[0]
     voice = (voice or language_voices.get(language_key, language_voices["en"])).strip()
+    # Treat repeated submissions of the same screenplay as one active job.
+    # Rendering settings are deliberately excluded from the fingerprint so a
+    # double-click/re-submit cannot create duplicate queue entries.
+    def _clean(value):
+        if isinstance(value, str):
+            return re.sub(r"\s+", " ", value).strip().casefold()
+        if isinstance(value, list):
+            return [_clean(item) for item in value]
+        if isinstance(value, dict):
+            return {str(key): _clean(val) for key, val in sorted(value.items())}
+        return value
+
+    story_identity = {
+        "title": payload.get("title", ""),
+        "logline": payload.get("logline", ""),
+        "characters": payload.get("characters", []),
+        "scenes": payload.get("scenes", []),
+    }
+    # Older/simple payloads may contain only a story or prompt field.
+    if not any(story_identity.values()):
+        story_identity = {"story": payload.get("story", payload.get("idea", payload))}
+    def _fingerprint(story_payload):
+        identity = {
+            "title": story_payload.get("title", ""),
+            "logline": story_payload.get("logline", ""),
+            "characters": story_payload.get("characters", []),
+            "scenes": story_payload.get("scenes", []),
+        }
+        if not any(identity.values()):
+            identity = {"story": story_payload.get("story", story_payload.get("idea", story_payload))}
+        canonical = json.dumps(
+            _clean(identity), ensure_ascii=False, sort_keys=True, separators=(",", ":")
+        )
+        return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+    story_fingerprint = _fingerprint(payload)
+    prompt_json = json.dumps(payload, ensure_ascii=False)
+
     with get_engine().begin() as conn:
+        # Serialize identical story submissions to avoid two simultaneous clicks
+        # creating two jobs at the same time.
+        conn.execute(
+            text("SELECT pg_advisory_xact_lock(hashtext(:fingerprint))"),
+            {"fingerprint": story_fingerprint},
+        )
+        # Backfill fingerprints for older queue rows so an already queued story
+        # submitted before this update is also recognized as the same job.
+        legacy_rows = conn.execute(text("""
+            SELECT id, prompt FROM cineai_colab_jobs
+            WHERE story_fingerprint IS NULL
+            ORDER BY created_at DESC
+        """)).mappings().all()
+        for legacy in legacy_rows:
+            try:
+                old_payload = json.loads(legacy["prompt"] or "{}")
+                if isinstance(old_payload, dict):
+                    old_fingerprint = _fingerprint(old_payload)
+                    conn.execute(text("""
+                        UPDATE cineai_colab_jobs SET story_fingerprint = :fingerprint
+                        WHERE id = :job_id AND story_fingerprint IS NULL
+                    """), {"fingerprint": old_fingerprint, "job_id": legacy["id"]})
+            except (TypeError, ValueError):
+                # Leave malformed legacy rows untouched; new jobs remain safe.
+                continue
+
+        existing = conn.execute(
+            text("""
+                SELECT id FROM cineai_colab_jobs
+                WHERE story_fingerprint = :fingerprint
+                ORDER BY created_at DESC
+                LIMIT 1
+            """),
+            {"fingerprint": story_fingerprint},
+        ).scalar_one_or_none()
+        if existing is not None:
+            return int(existing)
+
         result = conn.execute(
             text("""
                 INSERT INTO cineai_colab_jobs
-                (prompt, genre, duration_seconds, language, voice, aspect_ratio, status)
-                VALUES (:prompt, :genre, :duration, :language, :voice, :aspect, 'queued')
+                (prompt, genre, duration_seconds, language, voice, aspect_ratio,
+                 story_fingerprint, status)
+                VALUES (:prompt, :genre, :duration, :language, :voice, :aspect,
+                        :fingerprint, 'queued')
                 RETURNING id
             """),
             {
-                "prompt": json.dumps(payload, ensure_ascii=False),
+                "prompt": prompt_json,
                 "genre": genre,
                 "duration": int(duration_seconds),
                 "language": language,
                 "voice": voice,
                 "aspect": aspect_ratio,
+                "fingerprint": story_fingerprint,
             },
         )
         return int(result.scalar_one())
