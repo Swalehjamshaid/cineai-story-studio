@@ -682,16 +682,21 @@ def load_remote_movie(job_id: int):
         """), {"job_id": int(job_id)}).mappings().first()
     if not row:
         return None
-    data = row["video_data"]
-    if data is None or len(data) < 1024:
-        return None
-    # Verify the stored bytes against the worker's SHA-256 before serving them.
+    # psycopg/SQLAlchemy may return BYTEA as memoryview; Streamlit needs raw bytes.
+    data = bytes(row["video_data"]) if row["video_data"] is not None else b""
+    if len(data) < 1024:
+        raise RuntimeError(f"The stored video is too small to be a valid MP4 ({len(data)} bytes).")
+    # Verify stored bytes against SHA-256 before serving them.
     import hashlib
-    if hashlib.sha256(data).hexdigest() != row["sha256"]:
+    digest = hashlib.sha256(data).hexdigest()
+    if digest != row["sha256"]:
         raise RuntimeError("Stored MP4 checksum does not match the worker's verified checksum.")
-    return {"data": data, "filename": row["filename"],
-            "mime_type": row["mime_type"] or "video/mp4",
-            "size": int(row["file_size_bytes"])}
+    # A real MP4 normally contains an ftyp box near the beginning. A checksum
+    # only proves byte integrity; it does not prove the file is a playable MP4.
+    if b"ftyp" not in data[:64] or b"moov" not in data or b"mdat" not in data:
+        raise RuntimeError("The database bytes pass checksum verification but do not contain the required MP4 atoms (ftyp/moov/mdat). The worker must re-encode and re-upload this job.")
+    return {"data": data, "filename": row["filename"] or f"cineai_{job_id}.mp4",
+            "mime_type": "video/mp4", "size": len(data), "sha256": digest}
 
 
 colab_job_id = st.session_state.get("cineai_colab_job_id")
@@ -713,8 +718,9 @@ if colab_job_id and db_ready:
                 try:
                     movie = load_remote_movie(int(colab_job_id))
                     if movie:
-                        st.success("Your movie is ready. MP4 retrieved and checksum verified from Railway PostgreSQL.")
-                        st.video(movie["data"])
+                        st.success("MP4 retrieved from Railway PostgreSQL; checksum and MP4 container markers verified.")
+                        # Explicit MIME type avoids browser/Streamlit guessing the video format.
+                        st.video(movie["data"], format="video/mp4")
                         st.download_button(
                             "⬇ Download completed MP4",
                             data=movie["data"],
@@ -723,7 +729,7 @@ if colab_job_id and db_ready:
                             type="primary",
                             key=f"remote_movie_download_{colab_job_id}",
                         )
-                        st.caption(f"{movie['size'] / 1024 / 1024:.2f} MB · SHA-256 verified · Railway PostgreSQL")
+                        st.caption(f"{movie['size'] / 1024 / 1024:.2f} MB · SHA-256 verified · MP4 container checked · Railway PostgreSQL")
                     else:
                         st.warning("Job is marked completed, but no MP4 row was found in cineai_movie_files. Check the worker upload/verification logs.")
                 except Exception as movie_exc:
