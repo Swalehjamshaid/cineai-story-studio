@@ -667,27 +667,60 @@ if story:
 
 
 # ---------------------------------------------------------------------------
-# Colab remote job status
+# Deepnote remote job status — live PostgreSQL polling every second
 # ---------------------------------------------------------------------------
 colab_job_id = st.session_state.get("cineai_colab_job_id")
+
 if colab_job_id and db_ready:
     try:
         from cineai.database import get_colab_job
-        remote_job = get_colab_job(int(colab_job_id))
-        if remote_job:
-            st.markdown("### Colab rendering status")
-            st.write(f"Job #{remote_job['id']} · Status: **{remote_job['status']}** · Progress: {remote_job.get('progress', 0)}%")
-            if remote_job.get("error"):
-                st.error(remote_job["error"])
-            if remote_job.get("output_video"):
-                st.info("Video saved by Colab at: " + str(remote_job["output_video"]))
-            if remote_job.get("output_audio"):
-                st.info("Audio saved by Colab at: " + str(remote_job["output_audio"]))
-            if st.button("Refresh Colab job status", key="refresh_colab_job"):
-                st.rerun()
-    except Exception as colab_status_exc:
-        st.warning(f"Could not read Colab job status: {colab_status_exc}")
 
+        @st.fragment(run_every="1s")
+        def _cineai_live_remote_job_status(job_id: int):
+            """Refresh only this status panel; never rerun movie submission."""
+            remote_job = get_colab_job(int(job_id))
+            if not remote_job:
+                st.warning(f"Job #{job_id} was not found in Railway PostgreSQL.")
+                return
+
+            status = str(remote_job.get("status") or "unknown").lower()
+            progress = max(0, min(100, int(remote_job.get("progress") or 0)))
+            completed = int(remote_job.get("completed_scenes") or 0)
+            total = int(remote_job.get("total_scenes") or 0)
+
+            st.markdown("### Deepnote movie generation status")
+            st.write(f"Job #{remote_job['id']} · Status: **{status.upper()}** · Progress: **{progress}%**")
+            st.progress(progress, text=f"{progress}% completed")
+
+            m1, m2, m3 = st.columns(3)
+            m1.metric("Scenes completed", f"{completed} / {total}" if total else f"{completed} / —")
+            m2.metric("Worker status", "Processing" if status == "processing" else status.title())
+            m3.metric("Job ID", str(remote_job["id"]))
+
+            if status == "queued":
+                st.info("Your request is saved in Railway and is waiting for the Deepnote worker to claim it.")
+            elif status == "processing":
+                st.success("Deepnote has claimed this job. Progress is refreshed automatically every second from Railway PostgreSQL.")
+            elif status == "completed":
+                st.success("Movie generation completed. Check that the MP4 is available in your movie library.")
+            elif status == "failed":
+                st.error("Movie generation failed. Review the worker error below before retrying.")
+
+            if remote_job.get("error"):
+                st.error(str(remote_job["error"]))
+            if remote_job.get("output_video"):
+                st.caption("Railway output reference:")
+                st.code(str(remote_job["output_video"]), language=None)
+            if remote_job.get("output_audio"):
+                st.caption("Audio output reference:")
+                st.code(str(remote_job["output_audio"]), language=None)
+
+            st.caption("Live status is read from Railway PostgreSQL. The worker must write progress updates for the percentage and scene count to advance.")
+
+        _cineai_live_remote_job_status(int(colab_job_id))
+
+    except Exception as remote_status_exc:
+        st.warning(f"Could not read live Deepnote job status: {type(remote_status_exc).__name__}: {remote_status_exc}")
 
 
 # ---------------------------------------------------------------------------
