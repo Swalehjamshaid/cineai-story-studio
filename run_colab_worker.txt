@@ -1,0 +1,2 @@
+In Google Colab, upload colab_worker.py and run:
+!python /content/colab_worker.py
